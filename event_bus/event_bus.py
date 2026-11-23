@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -42,6 +43,8 @@ from nats.js.api import (
 )
 from nats.js.errors import BadRequestError, NotFoundError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+logger = logging.getLogger(__name__)
 
 # Shared with the audit log so both use one definition of "looks like an identifier".
 try:
@@ -326,6 +329,11 @@ class EventWorker:
                 max_deliver=self._cfg.max_deliver, filter_subject=self._subject),
         )
 
+    async def stop(self) -> None:
+        if self._sub is not None:
+            await self._sub.unsubscribe()
+            self._sub = None
+
     async def lag(self) -> Lag:
         info = await self._js.consumer_info(self._stream, self._durable)
         return Lag(info.num_pending, info.num_ack_pending, info.num_redelivered)
@@ -338,7 +346,7 @@ class EventWorker:
             return stats
         try:
             msgs = await self._sub.fetch(self._cfg.batch, timeout=self._cfg.fetch_timeout)
-        except nats.errors.TimeoutError:
+        except asyncio.TimeoutError:
             return stats
         for msg in msgs:
             await self._handle(msg, stats)
@@ -406,6 +414,7 @@ class EventWorker:
             return
         await msg.term()
         stats.dead += 1
+        logger.error("Event sent to dead-letter stream: reason=%s deliveries=%s", reason, deliveries)
 
 
 # ======================================================================

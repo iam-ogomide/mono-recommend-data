@@ -1,12 +1,15 @@
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
+import nats.errors
 import pytest
 
 from event_bus import (
     BusConfig, BusEvent, EventBusUnavailable, EventPublisher, EventWorker, IdentifierInEvent,
-    InMemoryLastSeen, Reject, RetryLater, WorkerConfig, dead_subject, ensure_streams, stream_configs,
+    InMemoryLastSeen, Reject, RetryLater, RunStats, WorkerConfig, dead_subject, ensure_streams, stream_configs,
     watch_max_deliveries,
 )
 
@@ -166,6 +169,141 @@ class TestPublish:
 # ---------------------------------------------------------------- consuming
 
 class TestConsume:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("timeout_error", [asyncio.TimeoutError, nats.errors.TimeoutError])
+    async def test_empty_fetch_timeout_is_normal(self, timeout_error):
+        js = AsyncMock()
+        js.pull_subscribe.return_value.fetch.side_effect = timeout_error
+        handler = AsyncMock()
+        worker = await make_worker(js, handler)
+
+        stats = await worker.run_once()
+
+        assert stats.processed == 0
+        handler.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_fetch_connection_error_is_not_swallowed(self):
+        js = AsyncMock()
+        js.pull_subscribe.return_value.fetch.side_effect = nats.errors.ConnectionClosedError
+        worker = await make_worker(js, AsyncMock())
+
+        with pytest.raises(nats.errors.ConnectionClosedError):
+            await worker.run_once()
+
+    @pytest.mark.asyncio
+    async def test_dead_letter_is_reported_without_message_content(self, caplog):
+        publisher = AsyncMock()
+        msg = AsyncMock()
+        msg.subject = "ccq.events.orchestrator"
+        msg.data = b"private-message"
+        worker = EventWorker(None, stream="CCQ_EVENTS", durable="test",
+                             subject=msg.subject, handler=AsyncMock(), publisher=publisher)
+
+        with caplog.at_level(logging.ERROR):
+            await worker._dead(msg, 1, 5, "MAX_DELIVERIES:RETRY_LATER", RunStats())
+
+        assert "Event sent to dead-letter stream: reason=MAX_DELIVERIES:RETRY_LATER deliveries=5" in caplog.text
+        assert "private-message" not in caplog.text
+
+    async def test_stopping_worker_drains_connection_and_redelivers_unacked_event(self, bus):
+        import nats
+
+        nc, js = bus
+        server_url = nc.connected_url.geturl()
+        cfg = WorkerConfig(batch=1, fetch_timeout=0.3, ack_wait=0.3)
+        worker = await make_worker(js, AsyncMock(), cfg=cfg)
+        await EventPublisher(js).publish(event())
+        messages = await worker._sub.fetch(1, timeout=1)
+        assert len(messages) == 1
+
+        await nc.publish(worker._sub._deliver, b"pending")
+        await nc.flush()
+        await asyncio.sleep(0.05)
+        assert worker._sub.pending_msgs == 1
+
+        await worker.stop()
+        await asyncio.wait_for(nc.drain(), timeout=2)
+
+        replacement = await nats.connect(servers=server_url)
+        try:
+            await asyncio.sleep(0.4)
+            received = []
+
+            async def handle(e):
+                received.append(e.event_id)
+
+            survivor = await make_worker(replacement.jetstream(), handle, cfg=cfg)
+            stats = await survivor.run_once()
+            assert stats.processed == 1
+            assert received == ["wh-1"]
+        finally:
+            await replacement.close()
+
+    def test_ctrl_c_stops_orchestrator_without_traceback(self, nats_url):
+        import os
+        import subprocess
+        import sys
+
+        script = """
+import asyncio
+import signal
+import runner
+from orchestrator import run_worker
+
+class FakeMongo:
+    def __init__(self, *args, **kwargs):
+        pass
+    def __getitem__(self, name):
+        return self
+    def close(self):
+        pass
+
+run_worker.MongoClient = FakeMongo
+runner.build_mongo_deps = lambda *args, **kwargs: object()
+
+async def schedule(publisher, stop, **kwargs):
+    await stop.wait()
+run_worker.run_daily_schedule = schedule
+
+make_worker = run_worker.make_orchestrator_worker
+def make_and_interrupt(js, service):
+    worker = make_worker(js, service)
+    async def run_until_interrupt(stop):
+        await js._nc.publish(worker._sub._deliver, b'pending')
+        await js._nc.flush()
+        await asyncio.sleep(0.05)
+        signal.raise_signal(signal.SIGINT)
+        await asyncio.Event().wait()
+    worker.run_forever = run_until_interrupt
+    return worker
+run_worker.make_orchestrator_worker = make_and_interrupt
+run_worker.main()
+"""
+        env = os.environ.copy()
+        env.update({
+            "NATS_URL": nats_url,
+            "ORCHESTRATOR_DATABASE_URL": "unused",
+            "MONGO_URI": "unused",
+            "MONGO_DB": "unused",
+            "REPORT_MONGO_URI": "",
+            "REPORT_MONGO_DB": "",
+            "REBOUND_MONGO_URI": "",
+            "REBOUND_MONGO_DB": "",
+            "REDIS_HOST": "",
+            "REDIS_PASSWORD": "",
+            "GEMINI_MODEL": "",
+            "ORCHESTRATOR_USE_VAULT": "0",
+        })
+        result = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=15
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "Worker stopped" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert "exception was never retrieved" not in result.stderr
+
     async def test_handled_event_is_acked_and_lag_clears(self, bus):
         _, js = bus
         pub, seen = EventPublisher(js), []

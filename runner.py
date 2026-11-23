@@ -33,6 +33,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 from pymongo import MongoClient
@@ -760,6 +761,64 @@ def run_with_db(
     cfg = RunnerConfig(dry_run=not write, auto_publish=publish, max_tokens_per_run=max_tokens)
     return run_daily(run_date, deps, cfg, now=now)
 
+
+def run_managed_daily(
+    run_date: date,
+    deps: RunnerDeps,
+    store,
+    cfg: RunnerConfig | None = None,
+    now: datetime | None = None,
+    run_id: str | None = None,
+) -> tuple[Any, Any]:
+    """Run the existing pipeline behind the durable Orchestrator MVP.
+
+    This is the integration seam for a later NATS worker or LangGraph adapter.
+    The recommendation logic itself stays in process_one_subscriber/run_daily.
+    """
+    from orchestrator.service import OrchestratorService
+
+    cfg = cfg or RunnerConfig()
+    now = now or datetime.now(timezone.utc)
+    step1 = select_subscribers(run_date, deps.subscribers, deps.step1_cfg)
+    state = RunState()
+
+    def process_subscriber(subscriber_id: str, effective_date: date, effective_run_id: str) -> dict[str, Any]:
+        row = process_one_subscriber(
+            subscriber_id,
+            effective_date,
+            effective_run_id,
+            deps,
+            cfg,
+            state,
+            now,
+        )
+        return row.model_dump(mode="json")
+
+    service = OrchestratorService(
+        store,
+        [],
+        process_subscriber,
+    )
+    run = service.start_run(
+        run_date,
+        trigger="daily",
+        run_id=run_id,
+        due_subscriber_ids=step1.due,
+    )
+
+    # Step 1 skips are already fully explained; add those rows once outside subscriber processing.
+    for skipped in step1.skipped:
+        service.checkpoint(
+            run.run_id,
+            skipped.subscriber_id or "UNKNOWN",
+            "step1",
+            "skipped",
+            {"reason": skipped.reason},
+        )
+
+    completed = service.run(run.run_id)
+    return completed, service
+
 # ===========================================================================
 # Fake end-to-end demo (no network, no Mongo, no real model)
 # ===========================================================================
@@ -868,6 +927,20 @@ def main(argv: list[str] | None = None) -> int:
         help="resolve BVNs from the vault instead of reading plaintext subscriber BVNs",
     )
     p.add_argument(
+        "--managed",
+        action="store_true",
+        help="run through the durable PostgreSQL Orchestrator",
+    )
+    p.add_argument(
+        "--managed-setup",
+        action="store_true",
+        help="apply the Orchestrator PostgreSQL schema before the managed run",
+    )
+    p.add_argument(
+        "--managed-run-id",
+        help="explicit stable run ID for managed runs",
+    )
+    p.add_argument(
         "--migrate-vault",
         action="store_true",
         help="validate/copy subscriber BVNs into the vault (dry run unless write is enabled)",
@@ -898,6 +971,10 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--only and --all-vault-migration cannot be used together")
     if args.migrate_vault and args.use_vault:
         p.error("vault migration and --use-vault are separate operations")
+    if args.managed_setup and not args.managed:
+        p.error("--managed-setup requires --managed")
+    if args.managed_run_id and not args.managed:
+        p.error("--managed-run-id requires --managed")
 
     if not uri or not db_name:
         print("Set MONGO_URI and MONGO_DB first (see the MongoDB section in runner.py).")
@@ -983,6 +1060,53 @@ def main(argv: list[str] | None = None) -> int:
           + (f", {names.recommendations}" if args.write else f"  ({names.recommendations}: dry run, not written)"))
 
     run_date = date.fromisoformat(args.date) if args.date else wat_today()
+    if args.managed:
+        orchestrator_dsn = os.environ.get("ORCHESTRATOR_DATABASE_URL")
+        if not orchestrator_dsn:
+            print("Set ORCHESTRATOR_DATABASE_URL to use --managed.")
+            return 2
+
+        import psycopg
+        from orchestrator.store import PostgresOrchestratorStore
+
+        store = PostgresOrchestratorStore(lambda: psycopg.connect(orchestrator_dsn))
+        if args.managed_setup:
+            schema_path = Path(__file__).resolve().parent / "orchestrator" / "schema.sql"
+            store.setup(schema_path.read_text(encoding="utf-8"))
+            print("Orchestrator PostgreSQL schema applied.")
+
+        deps = build_mongo_deps(
+            main_db,
+            report_db,
+            rebound_db,
+            names,
+            llm,
+            only=only,
+            use_vault=args.use_vault,
+        )
+        managed_run, managed_service = run_managed_daily(
+            run_date,
+            deps,
+            store,
+            RunnerConfig(
+                dry_run=not args.write,
+                auto_publish=args.publish,
+                max_tokens_per_run=args.max_tokens,
+            ),
+            run_id=args.managed_run_id,
+        )
+        subscriber_rows = store.list_subscriber_runs(managed_run.run_id)
+        print(
+            f"\n{managed_run.run_id}: status={managed_run.status.value}, "
+            f"due={managed_run.due_count}, skipped={managed_run.skipped_count}"
+        )
+        for row in subscriber_rows:
+            print(
+                f"  {row.subscriber_id:12} {row.status.value:10} "
+                f"attempt={row.attempt} reason={row.reason or '-'}"
+            )
+        return 0
+
     summary = run_with_db(
         main_db, report_db, rebound_db, names, run_date,
         llm=llm, only=only, write=args.write,
