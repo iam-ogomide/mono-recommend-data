@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from datetime import date, datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from uuid import uuid4
 
 from event_bus import (
@@ -16,6 +16,10 @@ from event_bus import (
 
 ORCHESTRATOR_EVENT_TYPE = "orchestrator.daily.requested"
 ORCHESTRATOR_DURABLE = "recommendation-orchestrator"
+ORCHESTRATOR_TEST_DURABLE = "recommendation-orchestrator-gateway-test"
+ORCHESTRATOR_TEST_SUBJECT = "ccq.events.orchestrator_test"
+ORCHESTRATOR_EXISTING_DURABLE = "recommendation-orchestrator-existing-gateway"
+ORCHESTRATOR_EXISTING_SUBJECT = "ccq.events.orchestrator_existing_gateway"
 logger = logging.getLogger(__name__)
 
 
@@ -71,6 +75,9 @@ def make_orchestrator_worker(
     service: ManagedRunService,
     *,
     publisher: EventPublisher | None = None,
+    on_run_created: Callable[[date, str], None] | None = None,
+    durable: str = ORCHESTRATOR_DURABLE,
+    subject: str = "ccq.events.orchestrator",
 ) -> EventWorker:
     publisher = publisher or EventPublisher(js)
 
@@ -96,6 +103,8 @@ def make_orchestrator_worker(
                 trigger="nats-daily",
                 run_id=run_id,
             )
+            if on_run_created is not None:
+                on_run_created(run_date, run.run_id)
             logger.info("Run processing started: run_id=%s", run.run_id)
             completed = service.run(run.run_id)
         except RuntimeError as exc:
@@ -119,8 +128,8 @@ def make_orchestrator_worker(
     return EventWorker(
         js,
         stream="CCQ_EVENTS",
-        durable=ORCHESTRATOR_DURABLE,
-        subject="ccq.events.orchestrator",
+        durable=durable,
+        subject=subject,
         handler=handle,
         publisher=publisher,
     )

@@ -49,3 +49,10 @@ CREATE INDEX IF NOT EXISTS orchestrator_subscriber_status_idx
     ON orchestrator_subscriber_runs(run_id, status);
 CREATE INDEX IF NOT EXISTS orchestrator_checkpoints_run_idx
     ON orchestrator_checkpoints(run_id, subscriber_id, created_at);
+
+CREATE TABLE IF NOT EXISTS orchestrator_decision_log (
+    run_id text NOT NULL,
+    subscriber_token text NOT NULL,
+    decision jsonb NOT NULL,
+    PRIMARY KEY (run_id, subscriber_token)
+);

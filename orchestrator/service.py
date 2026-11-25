@@ -255,13 +255,18 @@ class OrchestratorService:
                 run.run_id,
             )
             outcome = str(result.get("outcome", ""))
-            if outcome in ("SKIPPED", "SUPPRESSED", "NO_TRIGGER"):
+            if outcome == "ERROR":
+                row.status = SubscriberRunStatus.FAILED
+                row.reason = ";".join(result.get("reasons", [])) or "UNEXPECTED_ERROR"
+                row.retryable = bool(result.get("retryable", False))
+            elif outcome in ("SKIPPED", "SUPPRESSED", "NO_TRIGGER"):
                 row.status = SubscriberRunStatus.SKIPPED
             else:
                 row.status = SubscriberRunStatus.COMPLETED
             row.result = result
-            row.reason = None
-            row.retryable = False
+            if outcome != "ERROR":
+                row.reason = None
+                row.retryable = False
             row.updated_at = datetime.now(timezone.utc)
             self.store.update_subscriber_run(row)
             self.checkpoint(

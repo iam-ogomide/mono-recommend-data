@@ -106,6 +106,7 @@ def test_existing_runner_can_run_through_the_orchestrator():
             "cycle_day": 20,
         },
     ])
+    decision_log = runner.InMemoryDecisionLog()
     deps = runner.RunnerDeps(
         subscribers=subscribers,
         lookup=runner.FakeLookup({"SUB-A": "111"}),
@@ -119,7 +120,7 @@ def test_existing_runner_can_run_through_the_orchestrator():
         snapshots=runner.InMemorySnapshotStore(),
         repayments=runner.StubRepaymentSource({}),
         recommendations=runner.InMemoryRecommendationStore(),
-        decision_log=runner.InMemoryDecisionLog(),
+        decision_log=decision_log,
         llm=runner.FakeLLM(),
     )
     store = InMemoryOrchestratorStore()
@@ -135,6 +136,9 @@ def test_existing_runner_can_run_through_the_orchestrator():
     assert completed.status in (RunStatus.COMPLETED, RunStatus.FAILED)
     rows = store.list_subscriber_runs(completed.run_id)
     assert {row.subscriber_id for row in rows} == {"SUB-A"}
+    assert {row.subscriber_id for row in decision_log.rows} == {"SUB-A", "SUB-B"}
+    assert all(row.run_id == completed.run_id and row.logged_at for row in decision_log.rows)
+    assert next(row for row in decision_log.rows if row.subscriber_id == "SUB-B").outcome.value == "SKIPPED"
 
 
 def test_nats_daily_event_contains_no_direct_identifier():
@@ -158,7 +162,11 @@ async def test_worker_logs_run_and_subscriber_progress(caplog):
 
     store = InMemoryOrchestratorStore()
     service = OrchestratorService(store, ["private-subscriber"], lambda *_: {"outcome": "NO_TRIGGER"})
-    worker = make_orchestrator_worker(None, service, publisher=object())
+    created = []
+    worker = make_orchestrator_worker(
+        None, service, publisher=object(),
+        on_run_created=lambda run_date, run_id: created.append((run_date, run_id)),
+    )
 
     with caplog.at_level(logging.INFO):
         await worker._handler(daily_run_to_bus_event(date(2026, 11, 20), run_id="manual-test"))
@@ -169,6 +177,77 @@ async def test_worker_logs_run_and_subscriber_progress(caplog):
     assert "Subscriber processing finished: status=SKIPPED" in caplog.text
     assert "Run finished: run_id=manual-test status=COMPLETED" in caplog.text
     assert "private-subscriber" not in caplog.text
+    assert created == [(date(2026, 11, 20), "manual-test")]
+
+
+def test_managed_subscriber_processor_logs_unexpected_error_without_exception_details(monkeypatch):
+    from datetime import datetime
+
+    import runner
+
+    deps = runner.RunnerDeps(
+        subscribers=runner.FakeSubscriberSource([]),
+        lookup=runner.FakeLookup({}),
+        report_service=runner.FakeReportService({}),
+        snapshots=runner.InMemorySnapshotStore(),
+        repayments=runner.StubRepaymentSource({}),
+        recommendations=runner.InMemoryRecommendationStore(),
+        decision_log=runner.InMemoryDecisionLog(),
+        llm=runner.FakeLLM(),
+    )
+
+    def fail(*_):
+        raise ValueError("private-error-detail")
+
+    monkeypatch.setattr(runner, "process_one_subscriber", fail)
+    row = runner.process_and_log_subscriber(
+        "SUB-A",
+        date(2026, 11, 20),
+        "run-test",
+        deps,
+        runner.RunnerConfig(dry_run=True),
+        runner.RunState(),
+        datetime(2026, 11, 20, tzinfo=runner.timezone.utc),
+    )
+
+    assert row.outcome == runner.Outcome.ERROR
+    assert row.reasons == ["UNEXPECTED_ERROR:ValueError"]
+    assert row.logged_at
+    assert deps.decision_log.rows == [row]
+
+
+def test_mongo_decision_log_upserts_by_run_and_subscriber():
+    import runner
+
+    class Collection:
+        def __init__(self):
+            self.documents = []
+
+        def update_one(self, query, update, upsert=False):
+            document = next((item for item in self.documents if all(
+                item.get(key) == value for key, value in query.items()
+            )), None)
+            if document is None and upsert:
+                document = dict(query)
+                self.documents.append(document)
+            if document is not None:
+                document.update(update["$set"])
+
+    collection = Collection()
+    decision_log = runner.MongoDecisionLog(collection)
+    first = runner.DecisionRow(
+        run_id="run-test",
+        subscriber_id="SUB-A",
+        run_date="2026-11-20",
+        outcome=runner.Outcome.ERROR,
+    )
+    second = first.model_copy(update={"outcome": runner.Outcome.SENT})
+
+    decision_log.write(first)
+    decision_log.write(second)
+
+    assert len(collection.documents) == 1
+    assert collection.documents[0]["outcome"] == "SENT"
 
 
 @pytest.mark.asyncio
@@ -194,8 +273,9 @@ async def test_worker_logs_subscriber_failure_without_private_error_details(capl
 async def test_worker_reports_error_outcome(caplog):
     from .nats import daily_run_to_bus_event, make_orchestrator_worker
 
+    store = InMemoryOrchestratorStore()
     service = OrchestratorService(
-        InMemoryOrchestratorStore(), ["private-subscriber"], lambda *_: {"outcome": "ERROR"}
+        store, ["private-subscriber"], lambda *_: {"outcome": "ERROR"}
     )
     worker = make_orchestrator_worker(None, service, publisher=object())
 
@@ -203,6 +283,8 @@ async def test_worker_reports_error_outcome(caplog):
         await worker._handler(daily_run_to_bus_event(date(2026, 11, 20), run_id="manual-test"))
 
     assert "Subscriber processing finished with outcome=ERROR" in caplog.text
+    assert store.get_run("manual-test").status == RunStatus.FAILED
+    assert store.list_subscriber_runs("manual-test")[0].status == SubscriberRunStatus.FAILED
 
 
 @pytest.mark.asyncio

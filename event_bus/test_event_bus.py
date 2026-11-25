@@ -267,8 +267,8 @@ async def schedule(publisher, stop, **kwargs):
 run_worker.run_daily_schedule = schedule
 
 make_worker = run_worker.make_orchestrator_worker
-def make_and_interrupt(js, service):
-    worker = make_worker(js, service)
+def make_and_interrupt(js, service, **kwargs):
+    worker = make_worker(js, service, **kwargs)
     async def run_until_interrupt(stop):
         await js._nc.publish(worker._sub._deliver, b'pending')
         await js._nc.flush()

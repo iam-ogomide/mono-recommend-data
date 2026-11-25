@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 from pymongo import MongoClient
 import  traceback
@@ -86,6 +86,9 @@ from rebound import (
 )
 from subscriber import Step1Config, make_mongo_source, select_subscribers
 from dotenv import load_dotenv
+
+if TYPE_CHECKING:
+    from agents.policy_reviewer.agent import ReviewedDraft
 
 load_dotenv()  # optional .env file; real environment variables take priority
 # THE ONLY PLACE the MongoDB credentials are read. Everything else receives connected `db` objects.
@@ -222,6 +225,34 @@ class InMemoryDecisionLog:
         self.rows.append(row)
 
 
+def write_decision_log(deps: RunnerDeps, row: DecisionRow) -> None:
+    row.logged_at = datetime.now(timezone.utc).isoformat()
+    deps.decision_log.write(row)
+
+
+def process_and_log_subscriber(
+    subscriber_id: str,
+    run_date: date,
+    run_id: str,
+    deps: RunnerDeps,
+    cfg: RunnerConfig,
+    state: RunState,
+    now: datetime,
+) -> DecisionRow:
+    try:
+        row = process_one_subscriber(subscriber_id, run_date, run_id, deps, cfg, state, now)
+    except Exception as exc:
+        row = DecisionRow(
+            run_id=run_id,
+            subscriber_id=subscriber_id,
+            run_date=run_date.isoformat(),
+            outcome=Outcome.ERROR,
+            reasons=[f"UNEXPECTED_ERROR:{type(exc).__name__}"],
+        )
+    write_decision_log(deps, row)
+    return row
+
+
 # ===========================================================================
 # Fakes so the whole pipeline runs offline
 # ===========================================================================
@@ -273,6 +304,10 @@ class FakeLLM:
         )
 
 
+class RecommendationWriter(Protocol):
+    def write(self, facts: TriggerFacts, bureau: str) -> ReviewedDraft: ...
+
+
 # ===========================================================================
 # Wiring
 # ===========================================================================
@@ -292,6 +327,7 @@ class RunnerDeps:
     trigger_cfg: TriggerConfig = field(default_factory=TriggerConfig)
     limits_cfg: LimitsConfig = field(default_factory=LimitsConfig)
     validator_cfg: ValidatorConfig = field(default_factory=ValidatorConfig)
+    recommendation_writer: RecommendationWriter | None = None
 
 
 @dataclass
@@ -317,6 +353,9 @@ def process_one_subscriber(
     state: RunState,
     now: datetime,
 ) -> DecisionRow:
+    if deps.recommendation_writer is not None and (not cfg.dry_run or cfg.auto_publish):
+        raise ValueError("GATEWAY_RECOMMENDATION_REQUIRES_DRY_RUN")
+
     row = DecisionRow(
         run_id=run_id,
         subscriber_id=subscriber_id,
@@ -392,6 +431,21 @@ def process_one_subscriber(
             written_by, flagged = "template", True
             prompt_version, model_version = PROMPT_VERSION, "none"
             row.notes.append("COST_CEILING_REACHED")
+        elif deps.recommendation_writer is not None:
+            reviewed = deps.recommendation_writer.write(facts, ctx.bureau)
+            draft, review = reviewed.draft, reviewed.review
+            message = draft
+            written_by = "template" if draft.origin.value == "template" else "llm"
+            flagged = reviewed.needs_human
+            prompt_version, model_version = draft.prompt_version, draft.model_version or "none"
+            input_tokens = draft.input_tokens + review.input_tokens
+            output_tokens = draft.output_tokens + review.output_tokens
+            state.tokens_used += input_tokens + output_tokens
+            row.input_tokens += input_tokens
+            row.output_tokens += output_tokens
+            row.notes.append(f"REVIEW:{facts.trigger_code.value}:{review.verdict.value}")
+            if draft.failed_attempt_codes:
+                row.notes.append(f"WRITER_RETRIES:{facts.trigger_code.value}")
         else:
             written = generate_message(facts, deps.llm, deps.validator_cfg)
             message, written_by, flagged = written.message, written.source, written.flagged_for_review
@@ -450,9 +504,8 @@ def run_daily(
     rows: list[DecisionRow] = []
 
     def log(row: DecisionRow) -> None:
-        row.logged_at = datetime.now(timezone.utc).isoformat()
         rows.append(row)
-        deps.decision_log.write(row)
+        write_decision_log(deps, row)
 
     step1 = select_subscribers(run_date, deps.subscribers, deps.step1_cfg)
 
@@ -665,7 +718,12 @@ class MongoDecisionLog:
         self._c = collection
 
     def write(self, row: DecisionRow) -> None:
-        self._c.insert_one(row.model_dump(mode="json"))  # enums become plain strings
+        document = row.model_dump(mode="json")
+        self._c.update_one(
+            {"run_id": row.run_id, "subscriber_id": row.subscriber_id},
+            {"$set": document},
+            upsert=True,
+        )
 
 
 class _OnlySource:
@@ -702,9 +760,7 @@ def build_mongo_deps(
         raise ValueError("REPORT_SOURCE_COLLECTION is not set (where are the pulled reports stored?)")
 
     subscribers = main_db[names.subscribers]
-    source = make_mongo_source(subscribers)
-    if only:
-        source = _OnlySource(source, only)
+    source = make_mongo_source(subscribers, only=only)
     lookup = make_mongo_lookup(subscribers)
     if use_vault:
         vault = build_vault(main_db, names)
@@ -783,7 +839,7 @@ def run_managed_daily(
     state = RunState()
 
     def process_subscriber(subscriber_id: str, effective_date: date, effective_run_id: str) -> dict[str, Any]:
-        row = process_one_subscriber(
+        row = process_and_log_subscriber(
             subscriber_id,
             effective_date,
             effective_run_id,
@@ -808,6 +864,16 @@ def run_managed_daily(
 
     # Step 1 skips are already fully explained; add those rows once outside subscriber processing.
     for skipped in step1.skipped:
+        write_decision_log(
+            deps,
+            DecisionRow(
+                run_id=run.run_id,
+                subscriber_id=skipped.subscriber_id or "UNKNOWN",
+                run_date=run_date.isoformat(),
+                outcome=Outcome.SKIPPED,
+                reasons=[skipped.reason],
+            ),
+        )
         service.checkpoint(
             run.run_id,
             skipped.subscriber_id or "UNKNOWN",

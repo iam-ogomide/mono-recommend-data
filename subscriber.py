@@ -139,7 +139,7 @@ def select_due_subscribers(
     return select_subscribers(run_date, source, cfg).due
 
 
-def make_mongo_source(collection) -> SubscriberSource:
+def make_mongo_source(collection, only: set[str] | None = None) -> SubscriberSource:
     """Wrap a pymongo collection. Reads only the fields Step 1 needs (no names, no BVN)."""
 
     class _MongoSource:
@@ -153,7 +153,8 @@ def make_mongo_source(collection) -> SubscriberSource:
                 "cycle_day": 1,
                 "_id": 0,
             }
-            return list(collection.find({}, projection))
+            query = {"subscriber_id": {"$in": sorted(only)}} if only is not None else {}
+            return list(collection.find(query, projection))
 
     return _MongoSource()
 

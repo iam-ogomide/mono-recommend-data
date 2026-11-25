@@ -1,7 +1,9 @@
 # Orchestrator MVP
 
 The Orchestrator is a durable control layer around the existing recommendation
-pipeline. It does not call a model or hold PII.
+pipeline. The gateway test modes can invoke a local model. The existing-data
+test below uses vault tokens in its new PostgreSQL run records and decisions,
+but the underlying snapshot prototype still uses subscriber IDs.
 
 ## State
 
@@ -18,9 +20,239 @@ pipeline. It does not call a model or hold PII.
 - Process subscribers serially
 - Persist run and subscriber state
 - Persist start/completion checkpoints
+- Write per-subscriber decisions, including eligibility skips, to the configured decision log
 - Retry explicitly marked transient failures
 - Pause or cancel runs
 - Keep reruns idempotent by run ID
+
+## Offline agent playbooks
+
+`orchestrator.offline_agents.OfflineAgentOrchestrator` runs the supplied
+Recommendation, Identity Guardian, Income Insight, and Concierge agents with
+scripted model responses. Each hands its result to a separate Policy Reviewer;
+review is enforced and a rejection or unavailable review requires a human.
+Guardian retains its additional human-review requirement. The return value is
+for evaluation only, not for delivery.
+
+Use synthetic facts and explicitly supplied Concierge fixtures. No playbook
+connects to a model, subscriber data source, NATS, or a recommendation store.
+The existing daily worker is unchanged. Live use requires consent, entitlements,
+scoped authorization, real fact sources, and the remaining architecture controls.
+The supplied MCP prototype is not integrated as those controls.
+
+For example, from the repository root:
+
+```python
+from orchestrator.offline_agents import OfflineAgentOrchestrator
+
+result = OfflineAgentOrchestrator().recommendation(
+    {"trigger_code": "LOW_SCORE", "bureau": "CRC", "current_score": 572, "score_line": 600},
+    writer_responses=[],
+    reviewer_responses=[],
+)
+assert result.needs_human  # template fallback, not a publishable result
+```
+
+The agents now live under `agents/`; the supplied model gateway, local inference,
+and knowledge base prototypes are under `model_gateway/`, `local_inference/`,
+and `knowledge_base/`. Run their offline self-tests with, for example,
+`python -m agents.recommendation.agent --selftest` or
+`python -m agents.concierge.agent --selftest`. The remaining prototype
+dependencies are listed in `recommendation-engine-agents/requirements.txt`.
+
+## Synthetic gateway integration
+
+The managed recommendation flow can be exercised with the supplied Recommendation
+agent and Policy Reviewer through the local model gateway. This test uses
+in-memory subscriber data, snapshots, decisions and orchestrator state. The
+reviewer runs in shadow mode; its verdict is recorded in the decision notes.
+No recommendation is saved or published.
+
+Start `llama-server` on `127.0.0.1:8080` with the desired model and
+`LLAMA_API_KEY`. Set `GATEWAY_API_KEY` and a different `GATEWAY_ADMIN_KEY` in
+the environment or root `.env`. From the repository root, start the gateway:
+
+```powershell
+.\.venv\Scripts\python.exe -m model_gateway.gateway --serve --local-model granite-4.2-3b-Q4_K_M
+```
+
+In another terminal, run:
+
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator.gateway_demo
+```
+
+The demo prints its synthetic draft and reviewer verdict. Stop the gateway with
+Ctrl+C when finished. Gateway usage is currently written to a local JSONL file,
+not the Cost Tracker. The demo does not connect to NATS or databases; tests
+exercise the NATS handler with an in-memory store and a local test gateway.
+
+The new writer refuses non-dry-run or auto-publish execution.
+
+## Database-backed synthetic gateway test
+
+The NATS worker also has an **opt-in synthetic test mode** connecting subscriber
+selection, stored bureau reports, repayment summaries, trigger rules,
+Recommendation, and the shadow Policy Reviewer. The default worker and its
+scheduled NATS subject remain unchanged.
+
+Before using this mode:
+
+1. Confirm that the selected subscribers **and their associated bureau reports
+   and repayment records** are synthetic. Do not use real subscriber data.
+2. Provide a dedicated test NATS server with JetStream enabled and a separate
+   PostgreSQL test database. Apply `orchestrator/schema.sql` to that test database.
+   The test worker creates or updates JetStream streams, so do not point it at
+   a shared server. Use distinct test-only MongoDB snapshot and decision-log
+   collections; the worker writes to them even in dry-run mode.
+3. Configure the existing MongoDB connection, `REPORT_SOURCE_COLLECTION` and
+   other report/repayment settings as for the normal worker. Use synthetic
+   sources and make sure any existing recommendation history consulted for
+   the selected IDs is also synthetic.
+4. Start `llama-server` on `127.0.0.1:8080` and set `LLAMA_API_KEY` to its
+   key. The worker checks the local model server at startup.
+
+Set the following in the root `.env` or in **both** PowerShell terminals,
+substituting your dedicated test resources and synthetic subscriber IDs:
+
+```powershell
+$env:ORCHESTRATOR_MODEL_BACKEND = "local-gateway"
+$env:ORCHESTRATOR_DRY_RUN = "1"
+$env:ORCHESTRATOR_AUTO_PUBLISH = "0"
+$env:ORCHESTRATOR_SYNTHETIC_DATA = "1"
+$env:ORCHESTRATOR_TEST_SUBSCRIBER_IDS = "SYNTHETIC-1"
+$env:ORCHESTRATOR_TEST_NATS_URL = "nats://127.0.0.1:5222"
+$env:ORCHESTRATOR_TEST_DATABASE_URL = "<dedicated PostgreSQL test database URL>"
+$env:ORCHESTRATOR_TEST_SNAPSHOTS_COLLECTION = "gateway_test_snapshots"
+$env:ORCHESTRATOR_TEST_DECISION_COLLECTION = "gateway_test_decisions"
+$env:ORCHESTRATOR_SHOW_SYNTHETIC_DRAFT = "1"
+```
+
+`ORCHESTRATOR_SYNTHETIC_DATA=1` is your confirmation of the source data, not an
+automatic data check. The test NATS server and PostgreSQL database must really
+be separate: comparing connection strings cannot detect every alias. The test
+collection names must not overlap regular output or input collections.
+`ORCHESTRATOR_SHOW_SYNTHETIC_DRAFT=1` prints generated drafts to the worker
+terminal; omit it if the terminal output should not contain test data.
+
+In the first terminal, start the worker:
+
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator.run_worker
+```
+
+In the second, publish one request. Choose a date on which the selected
+subscriber's cycle is due:
+
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator.publish_gateway_test --date 2026-11-20
+```
+
+The test uses its own NATS subject and durable consumer and does not start the
+daily scheduler or use the configured Redis lock. Vault access must be
+disabled (`ORCHESTRATOR_USE_VAULT` must not be `1`). Check the worker output and
+the test PostgreSQL run/subscriber rows and MongoDB decision log for the
+outcome, triggers and `REVIEW:...` note. A run can complete without a model
+call if no subscriber is due, no trigger fires, or a sending limit suppresses
+it. A reviewer verdict of `unavailable` is not a successful review. In
+dry-run mode the generated recommendation is not saved or published; the
+optional terminal preview is the only copy of the draft.
+
+This mode embeds the same gateway component inside the worker, with the
+external tier disabled, and sends requests directly to localhost without
+proxies or redirects. It does **not** use the separate HTTP gateway service or
+its API/admin keys. Usage events are in memory for the test, not persisted or
+enforced by the Cost Tracker. `ORCHESTRATOR_LOCAL_MODEL` can override the
+default `granite-4.2-3b-Q4_K_M` model label.
+
+This is not production-ready: consent, entitlements, scoped tool access,
+policy enforcement, and budget controls remain necessary for real subscribers.
+
+## Existing-data local gateway development test
+
+This separate, explicitly opted-in mode reads selected existing subscribers,
+their stored reports, repayment schedules and recommendation history. It uses
+the existing NATS, MongoDB and orchestrator PostgreSQL connections; it does not
+create subscriber data. The test is manual, dry-run only, does not publish or
+save recommendations, and never enables the gateway's external model tier.
+
+**This is an unprotected development test, not the architecture's authorized
+production path.** Subscriber consent, entitlements, scoped authorization,
+policy checks and Cost Tracker enforcement are not implemented in this path.
+Only run it where the selected records' use is permitted and the operator is
+authorized. The vault is an in-process development implementation, not a
+service boundary. Mongo snapshot documents still contain subscriber IDs and
+score facts and are not encrypted by the application; existing run/history
+records are not migrated. Configure appropriate database permissions and
+encryption separately.
+
+The worker requires each selected subscriber to have a distinct, correctly
+formed `pii_token` referring to an active vault record, and uses the vault to
+resolve its BVN. Missing, malformed or erased tokens fail startup. The
+PostgreSQL decision log, new run/subscriber records and checkpoints use vault
+tokens in place of subscriber IDs. Run results may contain credit facts; protect
+the PostgreSQL database accordingly. Snapshot writes use the **existing**
+`RUNNER_SNAPSHOTS` collection and may replace a same-subscriber, bureau and
+date snapshot. The audit database receives vault access events. Test decisions
+are written to the new `orchestrator_decision_log` PostgreSQL table; they are
+not written to the MongoDB decision-log collection.
+
+Before starting:
+
+1. Select the permitted subscriber IDs and confirm their vault tokens are
+   provisioned. Do not copy tokens or identifiers into logs or chat. Existing
+   token migration and vault setup are described in [PII-VAULT.md](../PII-VAULT.md).
+   Migration writes to the vault and subscriber collection only when explicitly
+   requested; it is not run automatically.
+2. Set up `VAULT_KEKS`, `VAULT_KEK_CURRENT`, `VAULT_LOOKUP_KEY` and
+   `AUDIT_DATABASE_URL` and apply the audit schema as described in that guide.
+   The existing MongoDB connections, `NATS_URL`, `ORCHESTRATOR_DATABASE_URL`,
+   and `REPORT_SOURCE_COLLECTION` must also be configured.
+3. Have an administrator apply [schema.sql](schema.sql) to the existing
+   orchestrator database. This includes the new `orchestrator_decision_log`
+   table. The worker checks for that table but does not apply schema changes.
+4. Start the existing local `llama-server` on `127.0.0.1:8080` with its
+   `LLAMA_API_KEY`. The worker verifies the model server is reachable.
+
+From the repository root in PowerShell, set the following for the worker,
+substituting the selected IDs locally:
+
+```powershell
+$env:ORCHESTRATOR_MODEL_BACKEND = "local-gateway-existing"
+$env:ORCHESTRATOR_UNPROTECTED_DATA_TEST = "1"
+$env:ORCHESTRATOR_USE_VAULT = "1"
+$env:ORCHESTRATOR_DRY_RUN = "1"
+$env:ORCHESTRATOR_AUTO_PUBLISH = "0"
+$env:ORCHESTRATOR_TEST_SUBSCRIBER_IDS = "<selected-subscriber-id>"
+.\.venv\Scripts\python.exe -m orchestrator.run_worker
+```
+
+In another terminal, use a run date matching the selected subscriber's cycle:
+
+```powershell
+$env:ORCHESTRATOR_UNPROTECTED_DATA_TEST = "1"
+.\.venv\Scripts\python.exe -m orchestrator.publish_gateway_test --existing --date 2026-11-20
+```
+
+`NATS_URL` is read from the environment or root `.env`. This mode checks the
+existing `CCQ_EVENTS` stream instead of updating stream configuration; it
+creates/uses its own durable consumer and publishes to a separate subject.
+The daily scheduler and Redis lock are not used in this mode. Streams,
+consumer state, snapshots, PostgreSQL run state, decisions and vault audit
+events are still written. A completed run does not prove a model call occurred:
+the subscriber may not be due, facts may be unavailable, no trigger may fire,
+or history may suppress the trigger.
+
+Inspect `orchestrator_runs`, `orchestrator_subscriber_runs` and
+`orchestrator_decision_log` in the orchestrator database using the printed run
+ID. The decision includes the outcome, trigger and shadow-review notes. The
+draft is not saved or printed by default. To inspect it locally, explicitly set
+`ORCHESTRATOR_SHOW_EXISTING_DRAFT=1` in the worker terminal before starting it.
+This prints the draft and credit facts to the terminal, where they may be
+retained in terminal logs or visible to others. Do not share that output.
+`ORCHESTRATOR_SHOW_SYNTHETIC_DRAFT` does not enable this preview. A template
+fallback or an unavailable/skipped reviewer is not a successful
+model-and-reviewer result.
 
 ## Worker progress
 
@@ -35,6 +267,13 @@ Press Ctrl+C once to stop the worker and wait for it to close its connections.
 Apply `orchestrator/schema.sql` to the shared orchestrator database.
 
 ```python
+import psycopg
+from orchestrator import OrchestratorService, PostgresOrchestratorStore
+
+store = PostgresOrchestratorStore(
+    lambda: psycopg.connect("postgresql://user:password@host/database")
+)
+```
 
 ## NATS worker
 
@@ -45,11 +284,11 @@ requests through JetStream:
 $env:NATS_URL = "nats://localhost:4222"
 $env:ORCHESTRATOR_DATABASE_URL = "postgresql://..."
 python -m orchestrator.run_worker
-```python
+```
 
 NATS worker defaults to dry-run and never publishes recommendations. Set
 `ORCHESTRATOR_DRY_RUN=0` to save recommendations. Set
-`ORCHESTRATOR_AUTO_PUBLISH=1` only after human approval is configured.python
+`ORCHESTRATOR_AUTO_PUBLISH=1` only after human approval is configured.
 
 ## Redis and recovery
 
@@ -58,14 +297,7 @@ to prevent duplicate subscriber processing within a run. Redis locks expire
 after 15 minutes and PostgreSQL remains the source of truth.
 
 Call `service.reconcile(run_id)` after a worker restart to return interrupted
-`RUNNING` subscriber work to a retryable state.python
-import psycopg
-from orchestrator import OrchestratorService, PostgresOrchestratorStore
-
-store = PostgresOrchestratorStore(
-    lambda: psycopg.connect("postgresql://user:password@host/database")
-)
-```
+`RUNNING` subscriber work to a retryable state.
 
 The runner can use the PostgreSQL store without exposing PostgreSQL details in
 source control:
