@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import logging
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Protocol
@@ -76,6 +77,8 @@ def make_orchestrator_worker(
     *,
     publisher: EventPublisher | None = None,
     on_run_created: Callable[[date, str], None] | None = None,
+    on_run_finished: Callable[[str, str], None] | None = None,
+    offload_run: bool = False,
     durable: str = ORCHESTRATOR_DURABLE,
     subject: str = "ccq.events.orchestrator",
 ) -> EventWorker:
@@ -106,7 +109,15 @@ def make_orchestrator_worker(
             if on_run_created is not None:
                 on_run_created(run_date, run.run_id)
             logger.info("Run processing started: run_id=%s", run.run_id)
-            completed = service.run(run.run_id)
+            if offload_run:
+                running = asyncio.create_task(asyncio.to_thread(service.run, run.run_id))
+                try:
+                    completed = await asyncio.shield(running)
+                except asyncio.CancelledError:
+                    await running
+                    raise
+            else:
+                completed = service.run(run.run_id)
         except RuntimeError as exc:
             reason = str(exc)
             if reason in ("ALL_AGENTS_STOPPED", "DAILY_RUNS_STOPPED", "RECOMMENDATION_AGENT_STOPPED"):
@@ -120,6 +131,8 @@ def make_orchestrator_worker(
 
         if getattr(completed, "status", None) is not None:
             status = getattr(completed.status, "value", str(completed.status))
+            if on_run_finished is not None:
+                on_run_finished(run_id, status)
             if status == "FAILED":
                 logger.error("Run finished: run_id=%s status=%s", run_id, status)
                 return

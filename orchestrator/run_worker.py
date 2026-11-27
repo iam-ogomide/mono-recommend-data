@@ -65,7 +65,7 @@ def _gateway_test_subscribers(dry_run: bool, publish: bool) -> set[str] | None:
     return ids
 
 
-def _local_gateway_writer():
+def _local_gateway_writer(sink=None):
     from agents.policy_reviewer.agent import REVIEWER_PROMPT_VERSION, ReviewedDraft
     from agents.recommendation.agent import PROMPT_VERSION
     from local_inference.client import LocalLLMClient
@@ -84,7 +84,16 @@ def _local_gateway_writer():
     except (ConnectionError, RuntimeError, TimeoutError, OSError):
         raise RuntimeError("The local model server is unavailable or rejected LLAMA_API_KEY.") from None
 
-    gateway = ModelGateway(local, sink=MemorySink(), config=config)
+    cpu_meter = None
+    if os.environ.get("ORCHESTRATOR_MODEL_BACKEND") == "local-gateway-existing":
+        from model_gateway.cpu_meter import ProcessCpuMeter
+        import psutil
+        try:
+            meter = ProcessCpuMeter(int(_required_env("ORCHESTRATOR_LLAMA_PID")))
+        except (ValueError, psutil.Error, RuntimeError) as exc:
+            raise RuntimeError("ORCHESTRATOR_LLAMA_PID must identify an accessible llama-server process.") from exc
+        cpu_meter = meter.read
+    gateway = ModelGateway(local, sink=sink or MemorySink(), config=config, cpu_meter=cpu_meter)
     def show_draft(result: ReviewedDraft) -> None:
         print(json.dumps({
             "draft": result.draft.model_dump(mode="json"),
@@ -130,6 +139,9 @@ async def serve() -> None:
     publish = os.environ.get("ORCHESTRATOR_AUTO_PUBLISH", "0") == "1"
     test_subscribers = _gateway_test_subscribers(dry_run, publish)
     existing_mode = os.environ.get("ORCHESTRATOR_MODEL_BACKEND") == "local-gateway-existing"
+    save_drafts = os.environ.get("ORCHESTRATOR_SAVE_DRAFTS") == "1"
+    if save_drafts and (not existing_mode or not dry_run or publish):
+        raise ValueError("ORCHESTRATOR_SAVE_DRAFTS requires existing-data gateway dry-run mode.")
     if test_subscribers is None or existing_mode:
         nats_url = _required_env("NATS_URL")
         orchestrator_dsn = _required_env("ORCHESTRATOR_DATABASE_URL")
@@ -144,7 +156,20 @@ async def serve() -> None:
     import psycopg
     import runner
 
-    test_writer = _local_gateway_writer() if test_subscribers is not None else None
+    observability = None
+    usage_store = None
+    audit = None
+    if existing_mode:
+        from cost_tracker.model_usage import PostgresModelUsage
+        from orchestrator.observability import WorkflowObservability
+        usage_store = PostgresModelUsage(lambda: psycopg.connect(orchestrator_dsn))
+        audit = runner.build_audit_log()
+        observability = WorkflowObservability(
+            audit,
+            usage_store,
+        )
+        logger.warning("Workflow audit and model metering are best-effort in this development test.")
+    test_writer = _local_gateway_writer(observability) if test_subscribers is not None else None
     main_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000, tz_aware=True)
     main_db = main_client[mongo_db_name]
 
@@ -188,6 +213,28 @@ async def serve() -> None:
             if conn.execute("SELECT to_regclass('orchestrator_decision_log')").fetchone()[0] is None:
                 raise RuntimeError("Apply orchestrator/schema.sql before starting existing-data testing.")
         deps.decision_log = PostgresDecisionLog(lambda: psycopg.connect(orchestrator_dsn), tokens)
+        if save_drafts:
+            from recommendation_manager import RecommendationManager
+            if audit is None:
+                raise RuntimeError("Draft manager requires an audit log.")
+            with psycopg.connect(orchestrator_dsn) as conn:
+                row = conn.execute(
+                    "SELECT to_regclass('recommendation_drafts'), to_regclass('recommendation_draft_events')"
+                ).fetchone()
+                if not row or not all(row):
+                    raise RuntimeError("Apply recommendation_manager/schema.sql before saving drafts.")
+            manager = RecommendationManager(lambda: psycopg.connect(orchestrator_dsn), audit)
+
+            def save_draft(record, cycle_date, reviewed):
+                token = tokens.get(record.subscriber_id)
+                if token is None:
+                    raise ValueError("DRAFT_SUBSCRIBER_TOKEN_UNAVAILABLE")
+                try:
+                    manager.save_reviewed(record.run_id, cycle_date, token, reviewed)
+                except psycopg.Error:
+                    raise runner.DraftStorageUnavailable("DRAFT_STORE_UNAVAILABLE") from None
+
+            deps.draft_store = save_draft
         logger.warning(
             "Existing-data test: consent, policy, budget and encrypted snapshot controls are not enforced."
         )
@@ -198,15 +245,27 @@ async def serve() -> None:
 
     def process_subscriber(subscriber_id: str, run_date, run_id: str) -> dict:
         source_id = subscriber_for_token[subscriber_id] if existing_mode else subscriber_id
-        result = runner.process_and_log_subscriber(
-            source_id,
-            run_date,
-            run_id,
-            deps,
-            runner.RunnerConfig(dry_run=dry_run, auto_publish=publish),
-            state,
-            now or __import__("datetime").datetime.now(runner.timezone.utc),
-        ).model_dump(mode="json")
+        def process():
+            return runner.process_and_log_subscriber(
+                source_id,
+                run_date,
+                run_id,
+                deps,
+                runner.RunnerConfig(dry_run=dry_run, auto_publish=publish, save_gateway_drafts=save_drafts),
+                state,
+                now or __import__("datetime").datetime.now(runner.timezone.utc),
+            ).model_dump(mode="json")
+        if observability is not None:
+            rows = [
+                row for row in deps.subscribers.find_candidates()
+                if row.get("subscriber_id") == source_id
+            ]
+            if len(rows) != 1 or not isinstance(rows[0].get("plan"), str) or not rows[0]["plan"].strip():
+                raise ValueError("Selected subscriber must have one valid plan for cost attribution.")
+            with observability.subscriber(run_id, subscriber_id, rows[0]["plan"]):
+                result = process()
+        else:
+            result = process()
         if existing_mode:
             result["subscriber_id"] = subscriber_id
         return result
@@ -267,6 +326,8 @@ async def serve() -> None:
         if existing_mode:
             worker = make_orchestrator_worker(
                 js, service, on_run_created=log_step1_skips,
+                on_run_finished=observability.run_finished if observability is not None else None,
+                offload_run=True,
                 durable=ORCHESTRATOR_EXISTING_DURABLE, subject=ORCHESTRATOR_EXISTING_SUBJECT,
             )
         elif test_subscribers is None:
@@ -285,6 +346,10 @@ async def serve() -> None:
         )
         stop = asyncio.Event()
         scheduler_task = None
+        outbox_task = None
+        if usage_store is not None:
+            from cost_tracker.model_usage import deliver_outbox
+            outbox_task = asyncio.create_task(deliver_outbox(usage_store, EventPublisher(js), stop))
         if test_subscribers is None:
             scheduler_task = asyncio.create_task(
                 run_daily_schedule(
@@ -299,6 +364,8 @@ async def serve() -> None:
             stop.set()
             if scheduler_task is not None:
                 await scheduler_task
+            if outbox_task is not None:
+                await outbox_task
     finally:
         try:
             if worker is not None:

@@ -153,6 +153,8 @@ class LocalLLMClient:
         self.stats.append({
             "wall_ms": wall_ms,
             "prompt_n": in_tok, "predicted_n": out_tok,
+            "input_tokens_reported": usage.get("prompt_tokens") is not None or timings.get("prompt_n") is not None,
+            "output_tokens_reported": usage.get("completion_tokens") is not None or timings.get("predicted_n") is not None,
             "prompt_ms": float(timings.get("prompt_ms") or 0.0),
             "predicted_ms": float(timings.get("predicted_ms") or 0.0),
             "predicted_per_second": float(timings.get("predicted_per_second") or 0.0),

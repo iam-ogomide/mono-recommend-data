@@ -13,3 +13,4 @@ google-genai==1.0.0
 pyyaml==6.0.2
 psycopg[binary]==3.3.3
 redis==5.2.1
+psutil>=5.9

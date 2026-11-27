@@ -173,8 +173,11 @@ policy enforcement, and budget controls remain necessary for real subscribers.
 This separate, explicitly opted-in mode reads selected existing subscribers,
 their stored reports, repayment schedules and recommendation history. It uses
 the existing NATS, MongoDB and orchestrator PostgreSQL connections; it does not
-create subscriber data. The test is manual, dry-run only, does not publish or
-save recommendations, and never enables the gateway's external model tier.
+create subscriber data. The test is manual, dry-run only, does not publish,
+and never enables the gateway's external model tier. It saves no
+recommendations unless the separate `ORCHESTRATOR_SAVE_DRAFTS=1` Phase 1
+development option is enabled. That option stores drafts for local approval,
+not delivery; see [Recommendation Manager](../recommendation_manager/README.md).
 
 **This is an unprotected development test, not the architecture's authorized
 production path.** Subscriber consent, entitlements, scoped authorization,
@@ -212,7 +215,11 @@ Before starting:
    orchestrator database. This includes the new `orchestrator_decision_log`
    table. The worker checks for that table but does not apply schema changes.
 4. Start the existing local `llama-server` on `127.0.0.1:8080` with its
-   `LLAMA_API_KEY`. The worker verifies the model server is reachable.
+   `LLAMA_API_KEY`, dedicated to this test. Set `ORCHESTRATOR_LLAMA_PID` to
+   its process ID. The worker verifies the model server and CPU meter.
+5. Apply the Cost Tracker schemas and start its worker as described in
+   [end-to-end-testing-steps.md](../end-to-end-testing-steps.md). Local model
+   CPU receipts use placeholder prices and are not actual bills.
 
 From the repository root in PowerShell, set the following for the worker,
 substituting the selected IDs locally:
@@ -224,6 +231,7 @@ $env:ORCHESTRATOR_USE_VAULT = "1"
 $env:ORCHESTRATOR_DRY_RUN = "1"
 $env:ORCHESTRATOR_AUTO_PUBLISH = "0"
 $env:ORCHESTRATOR_TEST_SUBSCRIBER_IDS = "<selected-subscriber-id>"
+$env:ORCHESTRATOR_LLAMA_PID = "<llama-server-process-id>"
 .\.venv\Scripts\python.exe -m orchestrator.run_worker
 ```
 

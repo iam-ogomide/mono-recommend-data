@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS cost_ledger (
     plan              TEXT NOT NULL,
     subscriber_ref    TEXT NOT NULL,
     agent             TEXT,
+    run_id            TEXT,
 
     -- From the price clerk (pricing.py)
     original_cost     NUMERIC NOT NULL,

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import threading
 from datetime import date, datetime, timezone
@@ -16,6 +17,204 @@ from . import run_worker
 from .service import OrchestratorService
 from .store import InMemoryOrchestratorStore
 from subscriber import make_mongo_source, select_subscribers
+
+
+def test_existing_data_model_metering_records_each_attempt_and_run_audit():
+    from audit_logs.audit_log import AuditLog, AuditQuery, InMemoryAuditStore
+    from orchestrator.observability import WorkflowObservability
+
+    class Usage:
+        def __init__(self):
+            self.rows = []
+
+        def record(self, event, run_id, token, plan):
+            self.rows.append((event.copy(), run_id, token, plan))
+
+    audit = AuditLog(InMemoryAuditStore())
+    usage = Usage()
+    observer = WorkflowObservability(audit, usage)
+    model = ScriptedLLM(["not json", '{"answer":"ok"}', '{"verdict":"pass","reasons":[]}'])
+    samples = iter([1.0, 1.5, 2.0, 2.7, 3.0, 3.9])
+    gw = ModelGateway(model, sink=observer, cpu_meter=lambda: next(samples))
+    token = "subtok_" + "ab12" * 6
+    with observer.subscriber("test-run", token, "PRO"):
+        gw.client("recommendation").complete("system", "first")
+        gw.client("recommendation").complete("system", "previous reply was rejected")
+        gw.client("reviewer").complete("system", "second")
+    observer.run_finished("test-run", "COMPLETED")
+
+    assert [row[0]["agent"] for row in usage.rows] == ["recommendation", "recommendation", "reviewer"]
+    assert usage.rows[0][0]["reason"] == "local_invalid_json"
+    assert all(row[1:] == ("test-run", token, "PRO") for row in usage.rows)
+    assert [row[0]["cpu_seconds"] for row in usage.rows] == pytest.approx([0.5, 0.7, 0.9])
+    records = audit.query(AuditQuery(run_id="test-run", newest_first=False))
+    assert [record.action for record in records] == ["model_gateway", "model_gateway", "model_gateway", "run_finished"]
+    assert all(record.subject == token for record in records[:3])
+    assert audit.verify().ok
+
+
+def test_failed_model_attempt_is_metered_with_unknown_tokens():
+    from audit_logs.audit_log import AuditLog, InMemoryAuditStore
+    from model_gateway.gateway import Unavailable
+    from orchestrator.observability import WorkflowObservability
+
+    class Usage:
+        def __init__(self):
+            self.events = []
+
+        def record(self, event, run_id, token, plan):
+            self.events.append(event.copy())
+
+    usage = Usage()
+    observer = WorkflowObservability(AuditLog(InMemoryAuditStore()), usage)
+    samples = iter([10.0, 10.25])
+    gw = ModelGateway(ScriptedLLM([]), sink=observer, cpu_meter=lambda: next(samples))
+    with observer.subscriber("test-run", "subtok_" + "ab12" * 6, "PRO"):
+        with pytest.raises(Unavailable):
+            gw.client("recommendation").complete("system", "test")
+    assert len(usage.events) == 1
+    assert usage.events[0]["ok"] is False
+    assert usage.events[0]["latency_ms"] >= 0
+    assert usage.events[0]["cpu_seconds"] == 0.25
+    assert "input_tokens" not in usage.events[0]
+
+
+def test_meter_and_workflow_audit_failures_warn_and_do_not_stop_model(caplog):
+    import psycopg
+    from audit_logs.audit_log import AuditLog, InMemoryAuditStore
+    from orchestrator.observability import WorkflowObservability
+
+    class BrokenAudit(InMemoryAuditStore):
+        def append(self, build):
+            raise RuntimeError("unavailable")
+
+    class BrokenUsage:
+        def record(self, event, run_id, token, plan):
+            raise psycopg.OperationalError("unavailable")
+
+    observer = WorkflowObservability(AuditLog(BrokenAudit()), BrokenUsage())
+    gw = ModelGateway(ScriptedLLM(['{"answer":"ok"}']), sink=observer)
+    with observer.subscriber("test-run", "subtok_" + "ab12" * 6, "PRO"):
+        assert gw.client("recommendation").complete("system", "test").text
+    observer.run_finished("test-run", "COMPLETED")
+    assert "Model usage record missing" in caplog.text
+    assert "Workflow audit record missing" in caplog.text
+
+
+def test_model_usage_writes_measurement_and_cost_receipt_together():
+    from cost_tracker.model_usage import PostgresModelUsage
+
+    class Connection:
+        def __init__(self):
+            self.queries = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, sql, values):
+            self.queries.append((sql, values))
+
+    conn = Connection()
+    usage = PostgresModelUsage(lambda: conn)
+    event = {
+        "event_id": "event-1", "ts": "2026-11-20T09:00:00+00:00",
+        "agent": "recommendation", "model_version": "granite-4.2-3b-Q4_K_M",
+        "route": "local", "ok": True, "reason": "default",
+        "input_tokens": 10, "output_tokens": 5, "latency_ms": 1500, "cpu_seconds": 2.5,
+    }
+    token = "subtok_" + "ab12" * 6
+    usage.record(event, "test-run", token, "PRO")
+    assert conn.queries[0][1] == (
+        "event-1", event["ts"], "test-run", token, "recommendation",
+        event["model_version"], "local", True, "default", 10, 5, 1500, 2.5,
+    )
+    assert "ON CONFLICT (event_id) DO NOTHING" in conn.queries[0][0]
+    receipt = json.loads(conn.queries[1][1][1])
+    assert (receipt["event_id"], receipt["quantity"], receipt["unit"], receipt["plan"], receipt["run_id"]) == (
+        "event-1", 2.5, "cpu_seconds", "PRO", "test-run",
+    )
+    with pytest.raises(ValueError, match="token"):
+        usage.record(event, "test-run", "08031234567", "PRO")
+
+
+def test_cpu_meter_failure_does_not_invent_cost(caplog):
+    def broken_meter():
+        raise RuntimeError("unavailable")
+
+    sink = MemorySink()
+    gateway = ModelGateway(ScriptedLLM(['{"answer":"ok"}']), sink=sink, cpu_meter=broken_meter)
+    gateway.client("recommendation").complete("system", "test")
+    assert "cpu_seconds" not in sink.events[0]
+    assert "CPU measurement unavailable" in caplog.text
+
+
+def test_missing_provider_token_counts_are_not_recorded_as_zero():
+    class Model(ScriptedLLM):
+        def __init__(self):
+            super().__init__(['{"answer":"ok"}'])
+            self.stats = []
+
+        def complete(self, *args, **kwargs):
+            response = super().complete(*args, **kwargs)
+            self.stats.append({"input_tokens_reported": False, "output_tokens_reported": False})
+            return response
+
+    sink = MemorySink()
+    gateway = ModelGateway(Model(), sink=sink)
+    gateway.client("recommendation").complete("system", "test")
+    assert sink.events[0]["input_tokens"] is None
+    assert sink.events[0]["output_tokens"] is None
+
+
+@pytest.mark.asyncio
+async def test_offloaded_worker_keeps_run_outside_event_loop_thread():
+    loop_thread = threading.get_ident()
+    store = InMemoryOrchestratorStore()
+    threads = []
+    service = OrchestratorService(
+        store, ["SYNTHETIC"],
+        lambda subscriber_id, run_date, run_id: threads.append(threading.get_ident()) or {"outcome": "SENT"},
+    )
+    worker = make_orchestrator_worker(None, service, publisher=object(), offload_run=True)
+    await worker._handler(daily_run_to_bus_event(date(2026, 11, 20), run_id="thread-test"))
+    assert len(threads) == 1
+    assert threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+async def test_offloaded_worker_waits_for_model_work_when_cancelled():
+    from types import SimpleNamespace
+
+    started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    class Service:
+        def start_run(self, run_date, **kwargs):
+            return SimpleNamespace(run_id=kwargs["run_id"])
+
+        def run(self, run_id):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(timeout=5)
+            finished.set()
+            return SimpleNamespace(status=RunStatus.COMPLETED)
+
+    worker = make_orchestrator_worker(None, Service(), publisher=object(), offload_run=True)
+    task = asyncio.create_task(worker._handler(daily_run_to_bus_event(date(2026, 11, 20), run_id="cancel-test")))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()
 
 
 @pytest.fixture
@@ -90,6 +289,45 @@ def test_gateway_path_requires_dry_run_and_disables_auto_publish(gateway):
     assert not sink.events
 
 
+def test_opt_in_gateway_saves_shadow_draft_without_publishing(gateway):
+    client, sink = gateway
+    deps = synthetic_deps(GatewayRecommendationWriter.from_gateway(client))
+    saved = []
+    deps.draft_store = lambda record, day, reviewed: saved.append((record, day, reviewed))
+    row = runner.process_and_log_subscriber(
+        "SYNTHETIC", date(2026, 11, 20), "test-run", deps,
+        runner.RunnerConfig(dry_run=True, save_gateway_drafts=True),
+        runner.RunState(), datetime(2026, 11, 20, 9, tzinfo=timezone.utc),
+    )
+    assert row.outcome == runner.Outcome.DRAFTED
+    assert row.triggers_sent == []
+    assert row.triggers_drafted == ["LOW_SCORE"]
+    assert saved[0][1] == date(2026, 11, 20)
+    assert saved[0][2].mode == "shadow"
+    assert saved[0][2].review.verdict.value == "pass"
+    assert deps.recommendations.records == []
+    assert len(sink.events) == 2
+
+
+def test_draft_store_failure_is_not_reported_as_success(gateway):
+    client, _ = gateway
+    deps = synthetic_deps(GatewayRecommendationWriter.from_gateway(client))
+
+    def broken(record, day, reviewed):
+        raise runner.DraftStorageUnavailable("store unavailable")
+
+    deps.draft_store = broken
+    row = runner.process_and_log_subscriber(
+        "SYNTHETIC", date(2026, 11, 20), "test-run", deps,
+        runner.RunnerConfig(dry_run=True, save_gateway_drafts=True),
+        runner.RunState(), datetime.now(timezone.utc),
+    )
+    assert row.outcome == runner.Outcome.ERROR
+    assert row.reasons == ["UNEXPECTED_ERROR:DraftStorageUnavailable"]
+    assert row.retryable is True
+    assert deps.recommendations.records == []
+
+
 def test_gateway_failures_are_reported_not_successful_fallbacks():
     client = GatewayHTTPClient("http://127.0.0.1:1", "test-key", timeout=1)
     deps = synthetic_deps(GatewayRecommendationWriter.from_gateway(client))
@@ -136,6 +374,13 @@ def worker_test_env(monkeypatch):
 def test_worker_legacy_backend_is_default(monkeypatch):
     monkeypatch.delenv("ORCHESTRATOR_MODEL_BACKEND", raising=False)
     assert run_worker._gateway_test_subscribers(False, True) is None
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_draft_storage_outside_existing_data_mode(worker_test_env, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_SAVE_DRAFTS", "1")
+    with pytest.raises(ValueError, match="requires existing-data"):
+        await run_worker.serve()
 
 
 def test_mongo_selection_only_fetches_requested_subscribers():
@@ -291,6 +536,7 @@ def test_worker_gateway_rejects_unavailable_local_model(worker_test_env, monkeyp
 
 def test_existing_gateway_prints_draft_only_with_explicit_opt_in(worker_test_env, monkeypatch, capsys):
     import local_inference.client
+    import model_gateway.cpu_meter
 
     _, facts, message = next(case for case in GOLDEN if case[1]["trigger_code"] == "LOW_SCORE")
 
@@ -299,6 +545,10 @@ def test_existing_gateway_prints_draft_only_with_explicit_opt_in(worker_test_env
             pass
 
     monkeypatch.setenv("ORCHESTRATOR_MODEL_BACKEND", "local-gateway-existing")
+    monkeypatch.setenv("ORCHESTRATOR_LLAMA_PID", "123")
+    monkeypatch.setattr(model_gateway.cpu_meter, "ProcessCpuMeter", lambda pid: type(
+        "Meter", (), {"read": lambda self: 0.0}
+    )())
     monkeypatch.setenv("ORCHESTRATOR_SHOW_SYNTHETIC_DRAFT", "1")
     monkeypatch.delenv("ORCHESTRATOR_SHOW_EXISTING_DRAFT", raising=False)
     monkeypatch.setattr(
@@ -416,7 +666,7 @@ async def test_worker_wires_isolated_gateway_mode(worker_test_env, monkeypatch):
     monkeypatch.delenv("ORCHESTRATOR_AUTO_PUBLISH", raising=False)
     monkeypatch.setattr(runner.CollectionNames, "from_env", lambda: runner.CollectionNames(report_source="reports"))
     writer = object()
-    monkeypatch.setattr(run_worker, "_local_gateway_writer", lambda: writer)
+    monkeypatch.setattr(run_worker, "_local_gateway_writer", lambda sink=None: writer)
     monkeypatch.setattr(runner, "GeminiClient", lambda **kwargs: pytest.fail("Gemini must not be constructed"))
     captured = {}
     deps = synthetic_deps(None)
@@ -483,7 +733,8 @@ async def test_worker_wires_isolated_gateway_mode(worker_test_env, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_existing_worker_uses_vault_tokens_in_postgres_and_processes_selected_data(worker_test_env, monkeypatch):
+@pytest.mark.parametrize("save_drafts", [False, True])
+async def test_existing_worker_uses_vault_tokens_in_postgres_and_processes_selected_data(worker_test_env, monkeypatch, save_drafts):
     import orchestrator.service
     import psycopg
 
@@ -500,13 +751,22 @@ async def test_existing_worker_uses_vault_tokens_in_postgres_and_processes_selec
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("ORCHESTRATOR_DRY_RUN", raising=False)
     monkeypatch.delenv("ORCHESTRATOR_AUTO_PUBLISH", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_SAVE_DRAFTS", "1" if save_drafts else "0")
     monkeypatch.setattr(runner.CollectionNames, "from_env", lambda: runner.CollectionNames(report_source="reports"))
     monkeypatch.setattr(run_worker, "_existing_subscriber_tokens", lambda db, names, ids: {"SYNTHETIC": token})
 
     _, _, message = next(case for case in GOLDEN if case[1]["trigger_code"] == "LOW_SCORE")
-    gateway = ModelGateway(ScriptedLLM([message, '{"verdict":"pass","reasons":[]}']))
-    writer = GatewayRecommendationWriter(gateway.client("recommendation"), gateway.client("reviewer"))
-    monkeypatch.setattr(run_worker, "_local_gateway_writer", lambda: writer)
+    def make_writer(sink=None):
+        samples = iter([1.0, 1.5, 2.0, 2.75])
+        gateway = ModelGateway(
+            ScriptedLLM([message, '{"verdict":"pass","reasons":[]}']),
+            sink=sink, cpu_meter=lambda: next(samples),
+        )
+        return GatewayRecommendationWriter(gateway.client("recommendation"), gateway.client("reviewer"))
+    monkeypatch.setattr(run_worker, "_local_gateway_writer", make_writer)
+    from audit_logs.audit_log import AuditLog, AuditQuery, InMemoryAuditStore
+    audit = AuditLog(InMemoryAuditStore())
+    monkeypatch.setattr(runner, "build_audit_log", lambda: audit)
     deps = synthetic_deps(None)
     deps.subscribers = runner.FakeSubscriberSource([
         {"subscriber_id": "SYNTHETIC", "plan": "PRO", "subscription_status": "active", "cycle_day": 20}
@@ -532,9 +792,14 @@ async def test_existing_worker_uses_vault_tokens_in_postgres_and_processes_selec
 
         def execute(self, query, params=()):
             captured["sql"].append((query, params))
+            self.query, self.params = query, params
             return self
 
         def fetchone(self):
+            if "recommendation_draft_events" in self.query:
+                return ("recommendation_drafts", "recommendation_draft_events")
+            if "RETURNING draft_id" in self.query:
+                return (self.params[0],)
             return ("orchestrator_decision_log",)
 
     def build_deps(main, report, rebound, names, llm, *, only, use_vault):
@@ -581,6 +846,7 @@ async def test_existing_worker_uses_vault_tokens_in_postgres_and_processes_selec
     def make_worker(js, service, **kwargs):
         assert kwargs["subject"] == run_worker.ORCHESTRATOR_EXISTING_SUBJECT
         assert kwargs["durable"] == run_worker.ORCHESTRATOR_EXISTING_DURABLE
+        kwargs["on_run_finished"]("gateway-run", "COMPLETED")
         return Worker(service)
 
     monkeypatch.setattr(run_worker, "MongoClient", FakeMongo)
@@ -593,10 +859,25 @@ async def test_existing_worker_uses_vault_tokens_in_postgres_and_processes_selec
     await run_worker.serve()
     assert captured["snapshots"] == "runner_bureau_snapshots"
     assert captured["result"]["subscriber_id"] == token
-    assert captured["result"]["triggers_sent"] == ["LOW_SCORE"]
+    if save_drafts:
+        assert captured["result"]["outcome"] == "DRAFTED"
+        assert captured["result"]["triggers_drafted"] == ["LOW_SCORE"]
+        assert captured["result"]["triggers_sent"] == []
+        drafts = [params for query, params in captured["sql"] if "INSERT INTO recommendation_drafts" in query]
+        assert len(drafts) == 1 and drafts[0][3] == token
+        assert json.loads(drafts[0][5])["review"]["verdict"] == "pass"
+    else:
+        assert captured["result"]["triggers_sent"] == ["LOW_SCORE"]
     assert "REVIEW:LOW_SCORE:pass" in captured["result"]["notes"]
     assert token in repr(captured["sql"])
     assert "SYNTHETIC" not in repr(captured["sql"])
+    model_rows = [params for query, params in captured["sql"] if "INSERT INTO model_usage\n" in query]
+    assert [row[4] for row in model_rows] == ["recommendation", "reviewer"]
+    assert all(row[2:4] == ("gateway-run", token) for row in model_rows)
+    receipts = [json.loads(params[1]) for query, params in captured["sql"] if "INSERT INTO model_usage_outbox" in query]
+    assert [receipt["quantity"] for receipt in receipts] == [0.5, 0.75]
+    assert all(receipt["plan"] == "PRO" and receipt["run_id"] == "gateway-run" for receipt in receipts)
+    assert len(audit.query(AuditQuery(run_id="gateway-run"))) == 3
     assert not deps.recommendations.records
 
 

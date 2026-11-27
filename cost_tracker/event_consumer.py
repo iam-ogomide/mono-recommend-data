@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import logging
 from typing import Any, Callable, Mapping
 
 from event_bus import (
@@ -25,6 +26,7 @@ from .usage_event import UsageEvent
 
 USAGE_EVENT_TYPE = "usage.receipt"
 USAGE_DURABLE = "cost-tracker"
+logger = logging.getLogger(__name__)
 
 
 def usage_to_bus_event(
@@ -33,6 +35,16 @@ def usage_to_bus_event(
     received_at: datetime | None = None,
 ) -> BusEvent:
     event = UsageEvent.model_validate(receipt)
+    payload = {
+        "tier": event.tier,
+        "item": event.item,
+        "quantity": str(event.quantity),
+        "unit": event.unit,
+        "plan": event.plan,
+        "agent": event.agent,
+    }
+    if event.run_id is not None:
+        payload["run_id"] = event.run_id
     event = BusEvent(
         event_id=event.event_id,
         source=event.source,
@@ -40,14 +52,7 @@ def usage_to_bus_event(
         occurred_at=event.occurred_at,
         received_at=received_at or datetime.now(timezone.utc),
         subject_token=event.subscriber_ref,
-        payload={
-            "tier": event.tier,
-            "item": event.item,
-            "quantity": str(event.quantity),
-            "unit": event.unit,
-            "plan": event.plan,
-            "agent": event.agent,
-        },
+        payload=payload,
     )
     event.assert_no_identifiers()
     return event
@@ -103,7 +108,13 @@ def make_usage_worker(
     async def handle(event: BusEvent) -> None:
         receipt = usage_receipt_from_bus_event(event)
         with connection_factory() as connection:
-            handle_safely(receipt, prices, budgets, connection, redis_client, usd_to_ngn)
+            result = handle_safely(receipt, prices, budgets, connection, redis_client, usd_to_ngn)
+        if result["status"] == "set_aside":
+            logger.error("Cost receipt set aside; inspect bad_receipts for the reason.")
+        elif result["status"] == "recorded":
+            logger.info("Cost receipt recorded successfully.")
+        elif result["status"] == "duplicate":
+            logger.info("Cost receipt already recorded; counters checked.")
 
     return EventWorker(
         js,

@@ -172,7 +172,8 @@ def _is_json_object(text: str) -> bool:
 class ModelGateway:
     def __init__(self, local: LLMClient | None, external: LLMClient | Callable[[], LLMClient] | None = None,
                  sink: UsageSink | None = None, config: GatewayConfig | None = None,
-                 on_alert: Callable[[dict], None] | None = None, clock: Callable[[], float] = time.time):
+                 on_alert: Callable[[dict], None] | None = None, clock: Callable[[], float] = time.time,
+                 cpu_meter: Callable[[], float] | None = None):
         self._cfg = config or GatewayConfig()
         self._local = local
         self._external_src = external
@@ -181,6 +182,7 @@ class ModelGateway:
         self._sink: UsageSink = sink or MemorySink()
         self._on_alert = on_alert
         self._clock = clock
+        self._cpu_meter = cpu_meter
         self._cap = "none"
         self._cap_reason = ""
         self._lock = threading.Lock()
@@ -271,9 +273,13 @@ class ModelGateway:
         extra: dict[str, Any] = {"latency_ms": round(wall_ms)}
         stats = getattr(provider, "stats", [])
         if tier == "local":
-            extra["local_seconds"] = round(wall_ms / 1000.0, 3)          # the Cost Tracker allocates CPU cost from this
+            extra["local_seconds"] = round(wall_ms / 1000.0, 3)          # elapsed time, not measured CPU time
             if len(stats) > before:
                 extra["ttft_ms"] = round(stats[-1].get("prompt_ms") or 0) or None   # prompt-eval time = time to first word
+                if not stats[-1].get("input_tokens_reported", True):
+                    extra["input_tokens_unavailable"] = True
+                if not stats[-1].get("output_tokens_reported", True):
+                    extra["output_tokens_unavailable"] = True
         return resp, extra
 
     def complete(self, agent: str, prompt_version: str, expects_json: bool, system: str, user: str,
@@ -312,30 +318,42 @@ class ModelGateway:
             if provider is None:
                 reasons.append("external_not_configured")
                 continue
+            attempt_started = time.perf_counter()
+            cpu_before = None
+            if tier == "local" and self._cpu_meter is not None:
+                try:
+                    cpu_before = self._cpu_meter()
+                except RuntimeError:
+                    log.warning("Local CPU measurement unavailable before model attempt")
             try:
                 resp, extra = self._call(tier, provider, system, user, max_output_tokens, json_schema)
             except Exception as exc:   # the TYPE only, never the message
                 reasons.append(f"{tier}_error:{type(exc).__name__}")
+                cpu = self._cpu_delta(cpu_before)
                 self._record(**base, route=tier, reason=reasons[-1], ok=False, error_type=type(exc).__name__,
-                             model_version=getattr(provider, "model_version", None), escalated=escalated)
+                             model_version=getattr(provider, "model_version", None), escalated=escalated,
+                             latency_ms=round((time.perf_counter() - attempt_started) * 1000), **cpu)
                 continue
+            extra.update(self._cpu_delta(cpu_before))
             if tier == "external":
                 with self._lock:
                     self._ext_calls += 1
                     self._ext_tokens += resp.input_tokens + resp.output_tokens
+            input_tokens = None if extra.get("input_tokens_unavailable") else resp.input_tokens
+            output_tokens = None if extra.get("output_tokens_unavailable") else resp.output_tokens
             if expects_json and not _is_json_object(resp.text) and any(t for t in order[i + 1:]):
                 # not confident: try the next tier if there is one, remember this answer as a last resort
                 reasons.append(f"{tier}_invalid_json")
                 last_text_resp = (resp, tier, extra, getattr(provider, "model_version", ""))
                 self._record(**base, route=tier, reason=reasons[-1], ok=False, escalated=escalated,
                              model_version=getattr(provider, "model_version", None),
-                             input_tokens=resp.input_tokens, output_tokens=resp.output_tokens, **extra)
+                             input_tokens=input_tokens, output_tokens=output_tokens, **extra)
                 continue
             why = ("escalated_after_retry" if escalated and i == 0 and tier == "external"
                    else "default" if not reasons else "after:" + ";".join(reasons))
             self._record(**base, route=tier, reason=why, ok=True, escalated=escalated,
                          model_version=getattr(provider, "model_version", None),
-                         input_tokens=resp.input_tokens, output_tokens=resp.output_tokens, **extra)
+                         input_tokens=input_tokens, output_tokens=output_tokens, **extra)
             return resp, tier
 
         if last_text_resp is not None and all(r.endswith("invalid_json") or r.startswith(("external_", "cap_")) or r == "local_not_configured"
@@ -343,10 +361,24 @@ class ModelGateway:
             # the other tier was not available: hand back the best we have and let the agent's checks decide
             resp, tier, extra, mv = last_text_resp
             self._record(**base, route=tier, reason="last_resort:" + ";".join(reasons), ok=True, escalated=escalated,
-                         model_version=mv, input_tokens=resp.input_tokens, output_tokens=resp.output_tokens, **extra)
+                         model_version=mv,
+                         input_tokens=None if extra.get("input_tokens_unavailable") else resp.input_tokens,
+                         output_tokens=None if extra.get("output_tokens_unavailable") else resp.output_tokens, **extra)
             return resp, tier
         self._record(**base, route="unavailable", reason=";".join(reasons) or "no_tier", ok=False, escalated=escalated)
         raise Unavailable("no model tier could answer")
+
+    def _cpu_delta(self, before: float | None) -> dict:
+        if before is None or self._cpu_meter is None:
+            return {}
+        try:
+            delta = self._cpu_meter() - before
+            if delta < 0:
+                raise RuntimeError("CPU counter decreased")
+            return {"cpu_seconds": delta}
+        except RuntimeError:
+            log.warning("Local CPU measurement unavailable after model attempt")
+            return {}
 
     def model_version_of(self, tier: str) -> str:
         p = self._local if tier == "local" else (self._external or (self._external_src if hasattr(self._external_src, "complete") else None))

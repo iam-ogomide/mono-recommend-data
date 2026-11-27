@@ -54,6 +54,7 @@ class UsageEvent(BaseModel):
 
     # Which agent asked for this (for example "concierge"). Can be empty.
     agent: Optional[str] = None
+    run_id: Optional[str] = None
 
     @field_validator("subscriber_ref")
     @classmethod
@@ -70,7 +71,7 @@ if __name__ == "__main__":
     good = UsageEvent(
         source="local_inference",
         tier="local",
-        item="granite-4.1-3b",
+        item="granite-4.2-3b-Q4_K_M",
         quantity=3.2,
         unit="cpu_seconds",
         plan="standard",

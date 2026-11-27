@@ -12,7 +12,7 @@ from .usage_event import UsageEvent
 # These names must match sql/create_ledger.sql exactly.
 COLUMNS = [
     "event_id", "occurred_at", "source", "tier", "item", "quantity", "unit",
-    "plan", "subscriber_ref", "agent",
+    "plan", "subscriber_ref", "agent", "run_id",
     "original_cost", "original_currency", "fx_rate", "cost_ngn",
 ]
 
@@ -41,6 +41,7 @@ def build_ledger_row(event: UsageEvent, priced: dict) -> dict:
         "plan": event.plan,
         "subscriber_ref": event.subscriber_ref,
         "agent": event.agent,
+        "run_id": event.run_id,
         # From the price clerk
         "original_cost": priced["original_cost"],
         "original_currency": priced["original_currency"],

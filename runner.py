@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
 from pymongo import MongoClient
 import  traceback
@@ -103,16 +103,22 @@ rebound_db_name = os.environ.get("REBOUND_MONGO_DB") or db_name
 # Records
 class Outcome(str, Enum):
     SENT = "SENT"                # at least one recommendation was created
+    DRAFTED = "DRAFTED"          # saved for local review, not sent
     NO_TRIGGER = "NO_TRIGGER"    # evaluated, nothing fired
     SUPPRESSED = "SUPPRESSED"    # something fired, the limits blocked all of it
     SKIPPED = "SKIPPED"          # could not be evaluated (reason says why)
     ERROR = "ERROR"              # unexpected failure, caught so the run continues
 
 
+class DraftStorageUnavailable(RuntimeError):
+    retryable = True
+
+
 class RunnerConfig(BaseModel):
     auto_publish: bool = False           # False = every message is a draft for Admin review
     dry_run: bool = False                # True = do everything except save recommendations
     max_tokens_per_run: int | None = None  # cost guard: once reached, templates only
+    save_gateway_drafts: bool = False
 
 
 class RecommendationRecord(BaseModel):
@@ -153,6 +159,7 @@ class DecisionRow(BaseModel):
     non_performing_facilities: int | None = None
     triggers_fired: list[str] = []
     triggers_sent: list[str] = []
+    triggers_drafted: list[str] = []
     suppressed: list[dict[str, str]] = []
     used_template: bool = False
     input_tokens: int = 0
@@ -248,6 +255,7 @@ def process_and_log_subscriber(
             run_date=run_date.isoformat(),
             outcome=Outcome.ERROR,
             reasons=[f"UNEXPECTED_ERROR:{type(exc).__name__}"],
+            retryable=bool(getattr(exc, "retryable", False)),
         )
     write_decision_log(deps, row)
     return row
@@ -328,6 +336,7 @@ class RunnerDeps:
     limits_cfg: LimitsConfig = field(default_factory=LimitsConfig)
     validator_cfg: ValidatorConfig = field(default_factory=ValidatorConfig)
     recommendation_writer: RecommendationWriter | None = None
+    draft_store: Callable[[RecommendationRecord, date, ReviewedDraft], None] | None = None
 
 
 @dataclass
@@ -355,6 +364,10 @@ def process_one_subscriber(
 ) -> DecisionRow:
     if deps.recommendation_writer is not None and (not cfg.dry_run or cfg.auto_publish):
         raise ValueError("GATEWAY_RECOMMENDATION_REQUIRES_DRY_RUN")
+    if cfg.save_gateway_drafts and (
+        not cfg.dry_run or cfg.auto_publish or deps.recommendation_writer is None or deps.draft_store is None
+    ):
+        raise ValueError("GATEWAY_DRAFT_STORAGE_REQUIRES_DRY_RUN_AND_DRAFT_STORE")
 
     row = DecisionRow(
         run_id=run_id,
@@ -423,10 +436,13 @@ def process_one_subscriber(
 
     # ---- Steps 6-7 and 8: write, validate, save ----
     for facts in limits.to_send:
+        reviewed = None
         over_budget = (
             cfg.max_tokens_per_run is not None and state.tokens_used >= cfg.max_tokens_per_run
         )
         if over_budget:
+            if cfg.save_gateway_drafts:
+                raise ValueError("GATEWAY_DRAFT_REQUIRES_SHADOW_REVIEW")
             message = build_template_message(facts)
             written_by, flagged = "template", True
             prompt_version, model_version = PROMPT_VERSION, "none"
@@ -471,16 +487,26 @@ def process_one_subscriber(
             review_flag=flagged,
             deliver_after=next_send_time(now),
         )
-        if not cfg.dry_run:
+        if cfg.save_gateway_drafts:
+            if reviewed is None or deps.draft_store is None:
+                raise ValueError("GATEWAY_DRAFT_REQUIRES_SHADOW_REVIEW")
+            deps.draft_store(record, run_date, reviewed)
+            row.triggers_drafted.append(facts.trigger_code.value)
+        elif not cfg.dry_run:
             try:
                 deps.recommendations.save(record)
             except Exception:
                 row.outcome = Outcome.SKIPPED
                 row.reasons = ["MANAGER_UNAVAILABLE"]
                 return row
-        row.triggers_sent.append(facts.trigger_code.value)
+        if not cfg.save_gateway_drafts:
+            row.triggers_sent.append(facts.trigger_code.value)
         row.used_template = row.used_template or flagged
 
+    if cfg.save_gateway_drafts:
+        row.notes.append("DRAFTS_SAVED_NOT_PUBLISHED")
+        row.outcome = Outcome.DRAFTED
+        return row
     if cfg.dry_run:
         row.notes.append("DRY_RUN_NOTHING_SAVED")
     row.outcome = Outcome.SENT
@@ -541,7 +567,10 @@ def run_daily(
         skipped_by_step1=len(step1.skipped),
         outcomes=dict(Counter(row.outcome.value for row in rows)),
         reasons=dict(reasons),
-        recommendations_created=sum(len(row.triggers_sent) for row in rows if not cfg.dry_run),
+        recommendations_created=sum(
+            len(row.triggers_drafted) if cfg.save_gateway_drafts else len(row.triggers_sent) if not cfg.dry_run else 0
+            for row in rows
+        ),
         templates_used=sum(1 for row in rows if row.used_template),
         input_tokens=sum(row.input_tokens for row in rows),
         output_tokens=sum(row.output_tokens for row in rows),

@@ -1,3 +1,9 @@
+import asyncio
+import logging
+import os
+import subprocess
+import sys
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -8,6 +14,8 @@ from event_bus import BusEvent, EventPublisher, Reject
 from cost_tracker.counters import add_to_counters, day_key, event_key, quota_key
 from cost_tracker.bad_receipts import redact_identifiers
 from cost_tracker import consumer
+from cost_tracker import event_consumer
+from cost_tracker import run_worker
 from cost_tracker.enforce import load_budgets
 from cost_tracker.event_consumer import (
     USAGE_EVENT_TYPE,
@@ -16,6 +24,7 @@ from cost_tracker.event_consumer import (
     usage_to_bus_event,
 )
 from cost_tracker.pricing import load_prices
+from cost_tracker.usage_event import UsageEvent
 
 OCCURRED_AT = datetime(2026, 11, 15, 8, 0, tzinfo=timezone.utc)
 SUBSCRIBER_TOKEN = "subtok_" + "ab12" * 6
@@ -40,6 +49,188 @@ def receipt(**changes):
 def test_default_config_files_load_from_package_directory():
     assert "external-llm:input" in load_prices()
     assert "company" in load_budgets()
+
+
+@pytest.mark.asyncio
+async def test_cost_tracker_cancellation_stops_worker_before_draining(monkeypatch):
+    calls = []
+    running = asyncio.Event()
+
+    class Redis:
+        def close(self):
+            calls.append("redis closed")
+
+    class Worker:
+        async def start(self):
+            pass
+
+        async def run_forever(self, stop):
+            running.set()
+            await asyncio.Event().wait()
+
+        async def stop(self):
+            calls.append("worker stopped")
+
+    class Connection:
+        def jetstream(self):
+            return self
+
+        async def stream_info(self, name):
+            pass
+
+        async def drain(self):
+            calls.append("nats drained")
+
+    async def connect(**kwargs):
+        return Connection()
+
+    monkeypatch.setenv("NATS_URL", "nats://test")
+    monkeypatch.setenv("USD_TO_NGN", "1500")
+    monkeypatch.setenv("COST_TRACKER_EXISTING_STREAMS", "1")
+    monkeypatch.setattr(run_worker.nats, "connect", connect)
+    monkeypatch.setattr(run_worker, "get_redis", Redis)
+    monkeypatch.setattr(run_worker, "make_usage_worker", lambda *args, **kwargs: Worker())
+    task = asyncio.create_task(run_worker.serve())
+    await running.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == ["worker stopped", "nats drained", "redis closed"]
+
+
+def test_cost_tracker_ctrl_c_stops_without_traceback():
+    script = """
+import asyncio
+import os
+import signal
+from cost_tracker import run_worker
+
+os.environ.update(NATS_URL="nats://test", USD_TO_NGN="1500", COST_TRACKER_EXISTING_STREAMS="1")
+
+class Redis:
+    def close(self):
+        print("redis closed")
+
+class Worker:
+    async def start(self):
+        pass
+    async def run_forever(self, stop):
+        signal.raise_signal(signal.SIGINT)
+        await asyncio.Event().wait()
+    async def stop(self):
+        print("worker stopped")
+
+class Connection:
+    def jetstream(self):
+        return self
+    async def stream_info(self, name):
+        pass
+    async def drain(self):
+        print("nats drained")
+
+async def connect(**kwargs):
+    return Connection()
+
+run_worker.nats.connect = connect
+run_worker.get_redis = Redis
+run_worker.make_usage_worker = lambda *args, **kwargs: Worker()
+run_worker.main()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=os.getcwd(),
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["worker stopped", "nats drained", "redis closed"]
+    assert "Cost Tracker stopped" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_granite_cpu_receipt_is_priced_and_attributed_to_run(monkeypatch):
+    raw = receipt(
+        tier="local", item="granite-4.2-3b-Q4_K_M", quantity=2.5,
+        unit="cpu_seconds", run_id="gateway-run", agent="reviewer",
+    )
+    saved = []
+    monkeypatch.setattr(consumer, "write_ledger_row", lambda connection, row: saved.append(row) or True)
+    monkeypatch.setattr(consumer, "add_to_counters", lambda client, row: None)
+    result = consumer.handle_receipt(raw, load_prices(), {}, object(), object(), 1)
+    assert result["cost_ngn"] == Decimal("1.2500")
+    assert saved[0]["run_id"] == "gateway-run"
+    assert saved[0]["plan"] == "standard"
+    assert saved[0]["agent"] == "reviewer"
+    assert usage_receipt_from_bus_event(usage_to_bus_event(raw))["run_id"] == "gateway-run"
+
+
+@pytest.mark.asyncio
+async def test_outbox_retries_unacknowledged_receipt_with_same_id():
+    from cost_tracker.model_usage import deliver_outbox
+
+    raw = UsageEvent.model_validate(receipt(
+        tier="local", item="granite-4.2-3b-Q4_K_M",
+        quantity=2.5, unit="cpu_seconds", run_id="gateway-run",
+    )).model_dump(mode="json")
+
+    class Store:
+        def __init__(self):
+            self.delivered = []
+
+        def pending(self):
+            return [("usage-1", raw)]
+
+        def mark_delivered(self, event_id):
+            self.delivered.append(event_id)
+
+    class JetStream:
+        def __init__(self, fail, stop):
+            self.fail, self.stop = fail, stop
+            self.ids = []
+
+        async def publish(self, subject, data, headers=None, timeout=None):
+            self.ids.append(headers["Nats-Msg-Id"])
+            self.stop.set()
+            if self.fail:
+                raise TimeoutError()
+            return SimpleNamespace(stream="CCQ_USAGE", seq=1, duplicate=False)
+
+    store = Store()
+    stop = asyncio.Event()
+    failed = JetStream(True, stop)
+    await deliver_outbox(store, EventPublisher(failed), stop)
+    assert store.delivered == []
+
+    stop = asyncio.Event()
+    success = JetStream(False, stop)
+    await deliver_outbox(store, EventPublisher(success), stop)
+    assert store.delivered == ["usage-1"]
+    assert failed.ids == success.ids == ["usage-1"]
+
+
+def test_cpu_meter_samples_dedicated_process_and_detects_exit(monkeypatch):
+    from model_gateway import cpu_meter
+
+    class Process:
+        running = True
+
+        def name(self):
+            return "llama-server.exe"
+
+        def create_time(self):
+            return 42
+
+        def is_running(self):
+            return self.running
+
+        def cpu_times(self):
+            return SimpleNamespace(user=3.0, system=1.5)
+
+    process = Process()
+    monkeypatch.setattr(cpu_meter.psutil, "Process", lambda pid: process)
+    meter = cpu_meter.ProcessCpuMeter(123)
+    assert meter.read() == 4.5
+    process.running = False
+    with pytest.raises(RuntimeError, match="no longer running"):
+        meter.read()
 
 
 def test_usage_receipt_round_trips_through_the_existing_usage_stream_contract():
@@ -71,6 +262,44 @@ async def test_publisher_routes_receipts_to_the_existing_usage_stream():
     assert headers["Nats-Msg-Id"] == "usage-1"
     assert result.stream == "CCQ_USAGE"
     assert BusEvent.model_validate_json(raw).type == USAGE_EVENT_TYPE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "level", "message"),
+    [
+        ("recorded", logging.INFO, "Cost receipt recorded successfully."),
+        ("duplicate", logging.INFO, "Cost receipt already recorded; counters checked."),
+        ("set_aside", logging.ERROR, "Cost receipt set aside; inspect bad_receipts for the reason."),
+    ],
+)
+async def test_usage_worker_logs_receipt_outcome(monkeypatch, caplog, status, level, message):
+    monkeypatch.setattr(event_consumer, "handle_safely", lambda *args: {"status": status})
+    worker = event_consumer.make_usage_worker(
+        object(), prices={}, budgets={}, usd_to_ngn=1,
+        connection_factory=lambda: nullcontext(object()), redis_client=object(),
+    )
+    with caplog.at_level(logging.INFO, logger="cost_tracker.event_consumer"):
+        await worker._handler(usage_to_bus_event(receipt()))
+
+    assert [(record.levelno, record.message) for record in caplog.records] == [(level, message)]
+    assert SUBSCRIBER_TOKEN not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_usage_worker_does_not_log_success_when_processing_fails(monkeypatch, caplog):
+    def fail(*args):
+        raise RuntimeError("processing failed")
+
+    monkeypatch.setattr(event_consumer, "handle_safely", fail)
+    worker = event_consumer.make_usage_worker(
+        object(), prices={}, budgets={}, usd_to_ngn=1,
+        connection_factory=lambda: nullcontext(object()), redis_client=object(),
+    )
+    with caplog.at_level(logging.INFO, logger="cost_tracker.event_consumer"):
+        with pytest.raises(RuntimeError, match="processing failed"):
+            await worker._handler(usage_to_bus_event(receipt()))
+    assert "recorded successfully" not in caplog.text
 
 
 def test_usage_stream_consumer_rejects_non_receipt_events():

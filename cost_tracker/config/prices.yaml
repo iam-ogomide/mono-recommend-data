@@ -10,8 +10,8 @@ items:
     per: 1000000
     currency: USD
     unit: tokens
-  granite-4.1-3b:
-    price: 0.5        # a flat stand-in, naira per CPU second
+  granite-4.2-3b-Q4_K_M:
+    price: 0.5        # placeholder, naira per CPU second
     per: 1
     currency: NGN
     unit: cpu_seconds
