@@ -4,8 +4,10 @@ import hashlib
 import asyncio
 import logging
 from datetime import date, datetime, timezone
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
+
+import psycopg
 
 from event_bus import (
     BusEvent,
@@ -14,6 +16,11 @@ from event_bus import (
     Reject,
     RetryLater,
 )
+from .service import OrchestratorService
+from .store import OrchestratorStore
+
+if TYPE_CHECKING:
+    from .agent_workflow import AgentWorkflowDispatcher
 
 ORCHESTRATOR_EVENT_TYPE = "orchestrator.daily.requested"
 ORCHESTRATOR_DURABLE = "recommendation-orchestrator"
@@ -21,6 +28,9 @@ ORCHESTRATOR_TEST_DURABLE = "recommendation-orchestrator-gateway-test"
 ORCHESTRATOR_TEST_SUBJECT = "ccq.events.orchestrator_test"
 ORCHESTRATOR_EXISTING_DURABLE = "recommendation-orchestrator-existing-gateway"
 ORCHESTRATOR_EXISTING_SUBJECT = "ccq.events.orchestrator_existing_gateway"
+ORCHESTRATOR_AGENT_TEST_DURABLE = "recommendation-orchestrator-agent-test"
+ORCHESTRATOR_AGENT_TEST_SUBJECT = "ccq.events.agent_test"
+ORCHESTRATOR_AGENT_EVENT_TYPE = "orchestrator.agent.requested"
 logger = logging.getLogger(__name__)
 
 
@@ -117,7 +127,12 @@ def make_orchestrator_worker(
                     await running
                     raise
             else:
-                completed = service.run(run.run_id)
+                running = asyncio.create_task(asyncio.to_thread(service.run, run.run_id))
+                try:
+                    completed = await asyncio.shield(running)
+                except asyncio.CancelledError:
+                    await running
+                    raise
         except RuntimeError as exc:
             reason = str(exc)
             if reason in ("ALL_AGENTS_STOPPED", "DAILY_RUNS_STOPPED", "RECOMMENDATION_AGENT_STOPPED"):
@@ -143,6 +158,103 @@ def make_orchestrator_worker(
         stream="CCQ_EVENTS",
         durable=durable,
         subject=subject,
+        handler=handle,
+        publisher=publisher,
+    )
+
+
+def make_agent_test_worker(
+    js,
+    store: OrchestratorStore,
+    dispatcher: "AgentWorkflowDispatcher",
+    *,
+    publisher: EventPublisher | None = None,
+) -> EventWorker:
+    from .agent_workflow import AgentPlaybook
+    from .subscriber_adapters import sample_subscriber_adapters
+
+    publisher = publisher or EventPublisher(js)
+    adapters = sample_subscriber_adapters()
+
+    async def handle(event: BusEvent) -> None:
+        if event.type != ORCHESTRATOR_AGENT_EVENT_TYPE:
+            raise Reject("UNSUPPORTED_AGENT_EVENT")
+        event.assert_no_identifiers()
+        if not event.subject_token:
+            raise Reject("MISSING_SUBJECT_TOKEN")
+        agent_name = event.payload.get("agent")
+        if not isinstance(agent_name, str):
+            raise Reject("UNKNOWN_AGENT_PLAYBOOK")
+        try:
+            agent = AgentPlaybook(agent_name)
+        except ValueError:
+            raise Reject("UNKNOWN_AGENT_PLAYBOOK") from None
+
+        run_id = f"agent-test-{event.event_id}"
+        request = dict(event.payload)
+        source = request.get("source")
+        if source is not None and source != "synthetic_subscriber":
+            raise Reject("UNKNOWN_AGENT_TEST_SOURCE")
+        if source == "synthetic_subscriber" and set(request) != {"agent", "source"}:
+            raise Reject("INVALID_SYNTHETIC_SUBSCRIBER_REQUEST")
+
+        def process_subscriber(*context: Any) -> dict[str, Any]:
+            if context != (
+                event.subject_token,
+                event.occurred_at.date(),
+                run_id,
+            ):
+                raise ValueError("AGENT_EVENT_CONTEXT_MISMATCH")
+            if source == "synthetic_subscriber":
+                return dispatcher.dispatch_subscriber(agent.value, event.subject_token, adapters)
+            return dispatcher.dispatch(agent.value, request)
+
+        service = OrchestratorService(
+            store,
+            [event.subject_token],
+            process_subscriber,
+            agent_stop_switch=f"{agent.value}_agent_stopped",
+            check_daily_runs_stopped=False,
+        )
+        logger.info("Agent test started: run_id=%s agent=%s", run_id, agent.value)
+        try:
+            try:
+                run = service.start_run(
+                    event.occurred_at.date(),
+                    trigger=f"agent:{agent.value}",
+                    run_id=run_id,
+                    due_subscriber_ids=[event.subject_token],
+                )
+            except RuntimeError as exc:
+                if str(exc) == "ALL_AGENTS_STOPPED":
+                    raise RetryLater(delay=60) from None
+                raise Reject("AGENT_RUN_REJECTED") from None
+
+            completed = service.run(run.run_id)
+        except psycopg.Error as exc:
+            logger.error(
+                "Agent test database error: run_id=%s agent=%s error=%s sqlstate=%s",
+                run_id, agent.value, type(exc).__name__, exc.sqlstate or "unavailable",
+            )
+            raise
+
+        logger.info(
+            "Agent test finished: run_id=%s agent=%s status=%s",
+            run_id, agent.value, completed.status.value,
+        )
+        if completed.status.value == "FAILED":
+            reason = completed.metadata.get("reason")
+            if reason == "ALL_AGENTS_STOPPED" or (
+                isinstance(reason, str) and reason.endswith("_STOPPED")
+            ):
+                raise RetryLater(delay=60)
+            raise Reject("AGENT_PLAYBOOK_FAILED")
+
+    return EventWorker(
+        js,
+        stream="CCQ_EVENTS",
+        durable=ORCHESTRATOR_AGENT_TEST_DURABLE,
+        subject=ORCHESTRATOR_AGENT_TEST_SUBJECT,
         handler=handle,
         publisher=publisher,
     )

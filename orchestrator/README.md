@@ -89,6 +89,168 @@ exercise the NATS handler with an in-memory store and a local test gateway.
 
 The new writer refuses non-dry-run or auto-publish execution.
 
+## Synthetic agent playbook events
+
+The synthetic `local-gateway` worker also exposes the four implemented playbooks
+through a dedicated NATS subject: Recommendation, Identity Guardian, Income
+Insight, and Concierge. Each request selects one agent and supplies only that
+agent's validated synthetic facts. The orchestrator records the reviewed result
+as a subscriber-run result; it does not save or publish a recommendation.
+Reviews use enforce mode, and any draft that needs a person remains marked for
+human review.
+
+Start the synthetic worker as described above, with
+`ORCHESTRATOR_MODEL_BACKEND=local-gateway`,
+`ORCHESTRATOR_SYNTHETIC_DATA=1`, `ORCHESTRATOR_DRY_RUN=1`, and
+`ORCHESTRATOR_AUTO_PUBLISH=0`. Also set
+`ORCHESTRATOR_AGENT_PLAYBOOK_TESTS=1` in the worker terminal to enable the
+separate agent-event consumer. Then publish one sample event per desired agent:
+
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent recommendation
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent identity_guardian
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent income_insight
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent concierge
+```
+
+The publisher requires `ORCHESTRATOR_TEST_NATS_URL` to point to the dedicated
+synthetic test server. It uses a fixed synthetic subject token; do not adapt this
+test event to real subscriber data. The Concierge test uses its built-in
+synthetic fixtures. Each event creates an `agent:<name>` orchestrator run. Check
+the results in the test PostgreSQL database. Model usage for these playbook
+events stays in the worker's in-memory gateway sink and is not delivered to the
+Cost Tracker:
+
+The worker logs each agent test's run ID, agent and final run status. A
+PostgreSQL error is logged with its exception type and SQLSTATE, without
+connection details or subscriber facts. A `COMPLETED` run does not by itself
+mean that the model and reviewer succeeded: inspect `result` for template
+fallbacks, reviewer verdicts and `needs_human`.
+
+```sql
+SELECT run_id, trigger, status
+FROM orchestrator_runs
+WHERE trigger LIKE 'agent:%'
+ORDER BY created_at DESC;
+
+SELECT run_id, subscriber_id, status, result
+FROM orchestrator_subscriber_runs
+WHERE run_id LIKE 'agent-test-%'
+ORDER BY created_at DESC;
+```
+
+The `all_agents_stopped` switch applies to every playbook. Individual test
+switches use `<agent>_agent_stopped`, for example
+`identity_guardian_agent_stopped`. This synthetic route is not a production
+integration: real event sources, consent, entitlements, MCP-scoped authorization,
+production policy enforcement, and budget enforcement remain prerequisites.
+
+### Synthetic subscriber-to-agent adapters
+
+The same worker can also retrieve a built-in **synthetic subscriber** by its
+test token rather than receiving agent facts in the event:
+
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent recommendation --subscriber
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent identity_guardian --subscriber
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent income_insight --subscriber
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent concierge --subscriber
+```
+
+In the publisher terminal set `ORCHESTRATOR_SYNTHETIC_DATA=1`,
+`ORCHESTRATOR_AGENT_PLAYBOOK_TESTS=1`, and the same dedicated
+`ORCHESTRATOR_TEST_NATS_URL` used by the worker. The event carries a synthetic
+token and agent name, not the report or income facts.
+
+The adapters map the selected synthetic record as follows:
+
+- Recommendation uses the existing context, trigger and sending-limit rules
+  with that record's snapshots, repayment summary and history.
+- Guardian compares two same-subscriber, same-bureau synthetic item snapshots
+  with stable synthetic item keys, and supplies only type, dates and amount band.
+- Income Insight uses its existing CreditChek payload mapper.
+- Concierge receives only that subscriber's score, comparable score changes,
+  and available next repayment; missing tools do not use default fixtures.
+
+An unknown subscriber, missing required data, or mismatched history fails the
+run; no matching triggers produces `NO_TRIGGER`. Results are still persisted in
+the test orchestrator database and are not delivered. The synthetic sources and
+item keys are test contracts, **not integrations with real collections or
+webhooks**. Existing subscriber data sources for Income Insight and Guardian,
+the ownership/join keys, and their actual schemas still need confirmation. Do not
+point these adapters at real subscribers without the architecture's consent,
+authorization, scoped data-access, and budget controls.
+
+## Synthetic Concierge chat through the orchestrator
+
+This local test provides a terminal chat and an HTTP API. Every turn uses the
+synthetic subscriber adapter, creates a PostgreSQL orchestrator run, invokes the
+Concierge through the local model gateway, and applies the Policy Reviewer in
+enforce mode. A rejected or unavailable model review returns a fixed human-review
+message rather than the draft. The review verdict and run ID are visible.
+
+MongoDB stores AES-256-GCM encrypted conversation turns. Redis holds an encrypted
+short-lived session cache; if Redis is unavailable during a turn, the service
+logs a warning and reconstructs it from MongoDB. PostgreSQL stores run and
+review metadata, not the question or answer. Retain the same encryption key
+securely across restarts or existing conversations cannot be decrypted.
+
+This is **synthetic only**, not the architecture's live chat service. It has no
+subscriber authentication, consent, entitlement service, scoped authorization,
+MCP access, streaming, or production budget enforcement. The local API key is
+only a test access key, not subscriber authorization. The identifier filter is
+not a guarantee that all personal data is detected. Do not enter real personal
+or subscriber data. Use one API server process; concurrent server processes
+sharing sessions are not supported. The API does not use NATS.
+
+### Setup
+
+1. Start the local llama-server on `127.0.0.1:8080` using your `LLAMA_API_KEY`.
+2. Use a dedicated test PostgreSQL database and apply `orchestrator/schema.sql`
+   to it. Use a separate test MongoDB database and a test Redis instance or
+   isolated Redis database. Do not point these settings at real data. Connection
+   string comparisons cannot detect every alias of a shared service.
+3. In a PowerShell terminal at the project root, configure the test services:
+
+```powershell
+$env:CHAT_SYNTHETIC_MODE = "1"
+$env:ORCHESTRATOR_SYNTHETIC_DATA = "1"
+$env:ORCHESTRATOR_TEST_DATABASE_URL = "<dedicated PostgreSQL test URL>"
+$env:CHAT_TEST_MONGO_URI = "<test MongoDB connection URL>"
+$env:CHAT_TEST_MONGO_DB = "agent_workflow_chat_test"
+$env:CHAT_TEST_REDIS_URL = "<test Redis URL>"
+```
+
+Set `LLAMA_API_KEY`, `CHAT_API_KEY` (at least 32 characters), and
+`CHAT_ENCRYPTION_KEY` in the same terminal. The encryption key must be URL-safe
+base64 encoding of 32 random bytes. Generate and store both chat keys using your
+approved secrets manager; do not commit them or paste them into chat. The
+llama-server key must match the one used when starting the model server.
+
+4. Start the API and leave it running:
+
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator.chat_api
+```
+
+5. In another terminal, set the same `CHAT_API_KEY` and start the chat:
+
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator.chat_cli
+```
+
+Enter questions such as `What's my CRC score?`; type `/quit` to exit. To resume
+a prior synthetic session, use `--session <session-id>` with the same server
+configuration and encryption key.
+
+The API listens only on `127.0.0.1:8091` by default. It requires the
+`Authorization: Bearer <CHAT_API_KEY>` header. `POST /v1/sessions` with `{}` creates
+a session; `POST /v1/sessions/<session-id>/turn` with
+`{"question":"What's my CRC score?"}` submits a turn. A response includes
+`answer`, `review_verdict`, `needs_human` and `run_id`. `COMPLETED` describes
+the orchestration, not a successful reviewer verdict: a template or refusal
+may have a `skipped` review.
+
 ## Database-backed synthetic gateway test
 
 The NATS worker also has an **opt-in synthetic test mode** connecting subscriber

@@ -14,7 +14,8 @@ from pymongo import MongoClient
 from event_bus import ensure_streams
 from orchestrator.nats import (
     ORCHESTRATOR_EXISTING_DURABLE, ORCHESTRATOR_EXISTING_SUBJECT,
-    ORCHESTRATOR_TEST_DURABLE, ORCHESTRATOR_TEST_SUBJECT, make_orchestrator_worker,
+    ORCHESTRATOR_TEST_DURABLE, ORCHESTRATOR_TEST_SUBJECT, make_agent_test_worker,
+    make_orchestrator_worker,
 )
 from orchestrator.store import PostgresOrchestratorStore
 from orchestrator.locks import RedisRunLock
@@ -65,12 +66,9 @@ def _gateway_test_subscribers(dry_run: bool, publish: bool) -> set[str] | None:
     return ids
 
 
-def _local_gateway_writer(sink=None):
-    from agents.policy_reviewer.agent import REVIEWER_PROMPT_VERSION, ReviewedDraft
-    from agents.recommendation.agent import PROMPT_VERSION
+def _local_gateway_runtime(sink=None):
     from local_inference.client import LocalLLMClient
     from model_gateway.gateway import GatewayConfig, MemorySink, ModelGateway
-    from orchestrator.recommendation import GatewayRecommendationWriter
 
     local_key = _required_env("LLAMA_API_KEY")
     config = GatewayConfig(
@@ -93,7 +91,16 @@ def _local_gateway_writer(sink=None):
         except (ValueError, psutil.Error, RuntimeError) as exc:
             raise RuntimeError("ORCHESTRATOR_LLAMA_PID must identify an accessible llama-server process.") from exc
         cpu_meter = meter.read
-    gateway = ModelGateway(local, sink=sink or MemorySink(), config=config, cpu_meter=cpu_meter)
+    return ModelGateway(local, sink=sink or MemorySink(), config=config, cpu_meter=cpu_meter)
+
+
+def _local_gateway_writer(sink=None, gateway=None):
+    from agents.policy_reviewer.agent import REVIEWER_PROMPT_VERSION, ReviewedDraft
+    from agents.recommendation.agent import PROMPT_VERSION
+    from orchestrator.recommendation import GatewayRecommendationWriter
+
+    gateway = gateway or _local_gateway_runtime(sink)
+
     def show_draft(result: ReviewedDraft) -> None:
         print(json.dumps({
             "draft": result.draft.model_dump(mode="json"),
@@ -170,6 +177,19 @@ async def serve() -> None:
         )
         logger.warning("Workflow audit and model metering are best-effort in this development test.")
     test_writer = _local_gateway_writer(observability) if test_subscribers is not None else None
+    enable_agent_tests = os.environ.get("ORCHESTRATOR_AGENT_PLAYBOOK_TESTS") == "1"
+    if enable_agent_tests and (
+        test_subscribers is None or existing_mode
+    ):
+        raise ValueError(
+            "Agent playbook tests require the synthetic local-gateway mode."
+        )
+    agent_dispatcher = None
+    if enable_agent_tests:
+        from orchestrator.agent_workflow import AgentWorkflowDispatcher
+
+        agent_gateway = _local_gateway_runtime()
+        agent_dispatcher = AgentWorkflowDispatcher(agent_gateway.client)
     main_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000, tz_aware=True)
     main_db = main_client[mongo_db_name]
 
@@ -316,6 +336,7 @@ async def serve() -> None:
 
     nc = None
     worker = None
+    workers = []
     try:
         nc = await nats.connect(servers=nats_url)
         js = nc.jetstream()
@@ -337,12 +358,17 @@ async def serve() -> None:
                 js, service, on_run_created=log_step1_skips,
                 durable=ORCHESTRATOR_TEST_DURABLE, subject=ORCHESTRATOR_TEST_SUBJECT,
             )
-        await worker.start()
+        workers.append(worker)
+        if agent_dispatcher is not None:
+            workers.append(make_agent_test_worker(js, store, agent_dispatcher))
+        for active_worker in workers:
+            await active_worker.start()
         logger.info(
-            "Worker ready: waiting for runs (dry_run=%s auto_publish=%s backend=%s)",
+            "Worker ready: waiting for runs (dry_run=%s auto_publish=%s backend=%s agent_playbooks=%s)",
             dry_run,
             publish,
             "local-gateway-existing" if existing_mode else "local-gateway" if test_subscribers is not None else "legacy",
+            agent_dispatcher is not None,
         )
         stop = asyncio.Event()
         scheduler_task = None
@@ -359,7 +385,12 @@ async def serve() -> None:
                 )
             )
         try:
-            await worker.run_forever(stop)
+            if len(workers) == 1:
+                await workers[0].run_forever(stop)
+            else:
+                await asyncio.gather(
+                    *(active_worker.run_forever(stop) for active_worker in workers)
+                )
         finally:
             stop.set()
             if scheduler_task is not None:
@@ -368,8 +399,8 @@ async def serve() -> None:
                 await outbox_task
     finally:
         try:
-            if worker is not None:
-                await worker.stop()
+            for active_worker in reversed(workers):
+                await active_worker.stop()
         finally:
             try:
                 if nc is not None:

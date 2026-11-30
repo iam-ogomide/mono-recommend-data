@@ -35,12 +35,16 @@ class OrchestratorService:
         *,
         max_attempts: int = 3,
         run_lock: RunLock | None = None,
+        agent_stop_switch: str | None = "recommendation_agent_stopped",
+        check_daily_runs_stopped: bool = True,
     ) -> None:
         self.store = store
         self.subscriber_ids = subscriber_ids
         self.process_subscriber = process_subscriber
         self.max_attempts = max_attempts
         self.run_lock = run_lock
+        self.agent_stop_switch = agent_stop_switch
+        self.check_daily_runs_stopped = check_daily_runs_stopped
 
     def start_run(
         self,
@@ -50,7 +54,7 @@ class OrchestratorService:
         run_id: str | None = None,
         due_subscriber_ids: list[str] | None = None,
     ) -> OrchestratorRun:
-        if self.store.is_stopped("daily_runs_stopped"):
+        if self.check_daily_runs_stopped and self.store.is_stopped("daily_runs_stopped"):
             raise RuntimeError("DAILY_RUNS_STOPPED")
         if self.store.is_stopped("all_agents_stopped"):
             raise RuntimeError("ALL_AGENTS_STOPPED")
@@ -147,8 +151,13 @@ class OrchestratorService:
 
         if self.store.is_stopped("all_agents_stopped"):
             return self._fail_run(run, "ALL_AGENTS_STOPPED")
-        if self.store.is_stopped("recommendation_agent_stopped"):
-            return self._fail_run(run, "RECOMMENDATION_AGENT_STOPPED")
+        if self.agent_stop_switch and self.store.is_stopped(self.agent_stop_switch):
+            reason = (
+                "RECOMMENDATION_AGENT_STOPPED"
+                if self.agent_stop_switch == "recommendation_agent_stopped"
+                else f"{self.agent_stop_switch.upper()}_STOPPED"
+            )
+            return self._fail_run(run, reason)
 
         now = datetime.now(timezone.utc)
         run.status = RunStatus.RUNNING

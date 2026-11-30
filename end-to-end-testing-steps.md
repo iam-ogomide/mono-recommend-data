@@ -604,6 +604,39 @@ Do not stop shared services other people need. An undelivered outbox receipt
 remains available when the orchestrator worker restarts; unacknowledged
 JetStream receipts can be redelivered.
 
+## Optional: exercise each agent playbook with synthetic events
+
+The synthetic `local-gateway` worker can route a test event to Recommendation,
+Identity Guardian, Income Insight, or Concierge. This uses synthetic facts and
+the Concierge's built-in fixtures; it does not read a subscriber, save a
+recommendation, or publish a response. It still needs the dedicated test NATS
+server, test PostgreSQL database, and local model setup from the orchestrator
+README. Start the worker with `ORCHESTRATOR_MODEL_BACKEND=local-gateway`,
+`ORCHESTRATOR_SYNTHETIC_DATA=1`, `ORCHESTRATOR_DRY_RUN=1`, and
+`ORCHESTRATOR_AUTO_PUBLISH=0`. Set
+`ORCHESTRATOR_AGENT_PLAYBOOK_TESTS=1` in the worker terminal to enable the
+agent-event consumer, then run one or more commands in another terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent recommendation
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent identity_guardian
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent income_insight
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent concierge
+```
+
+`ORCHESTRATOR_TEST_NATS_URL` must be the dedicated synthetic NATS server, not a
+shared or production server. Inspect `orchestrator_runs` and
+`orchestrator_subscriber_runs` using the `agent:<name>` trigger and printed run
+IDs. Results may contain the synthetic facts and draft; keep them local.
+Successful synthetic routing does not establish that production data sources,
+consent, entitlements, scoped MCP authorization, policy controls, or budget
+enforcement are ready.
+
+To test the subscriber-to-agent adapters instead of passing sample facts directly
+in the event, add `--subscriber` to any command above. This selects the built-in
+synthetic subscriber and derives the agent's facts from that record. See
+`orchestrator\README.md` for the supported data and missing-source behavior.
+
 The new audit and metering integration has not yet been verified end to end
 against the live services. Remove credentials, subscriber IDs and personal
 data before sharing errors.
