@@ -2,12 +2,14 @@ import json
 import threading
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import redis
 
 from agents.concierge.agent import GOLDEN
 from agents.recommendation.agent import ScriptedLLM
+from orchestrator import chat_api
 from orchestrator.agent_workflow import AgentWorkflowDispatcher
 from orchestrator.chat import (
     ChatInputError, ChatRunFailed, EncryptedChatHistory, SAFE_HANDOFF,
@@ -171,3 +173,23 @@ def test_local_api_and_terminal_client_use_the_reviewed_workflow():
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_api_ctrl_c_closes_server_and_connections(monkeypatch, caplog):
+    mongo, cache = Mock(), Mock()
+    server = Mock()
+    server.__enter__ = Mock(return_value=server)
+    server.__exit__ = Mock(return_value=False)
+    server.serve_forever.side_effect = KeyboardInterrupt
+    monkeypatch.setenv("CHAT_API_KEY", "a" * 32)
+    monkeypatch.setattr(chat_api, "load_dotenv", lambda: None)
+    monkeypatch.setattr(chat_api, "build_chat", lambda: (object(), mongo, cache))
+    monkeypatch.setattr(chat_api, "ChatServer", lambda *args: server)
+
+    with caplog.at_level("INFO", logger="orchestrator.chat_api"):
+        chat_api.main()
+
+    server.__exit__.assert_called_once()
+    mongo.close.assert_called_once()
+    cache.close.assert_called_once()
+    assert "Synthetic Concierge chat API stopped" in caplog.text

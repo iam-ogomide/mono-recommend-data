@@ -158,6 +158,8 @@ def main() -> None:
         with ChatServer(("127.0.0.1", port), chat, api_key) as server:
             logger.info("Synthetic Concierge chat API ready on 127.0.0.1:%s", port)
             server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Synthetic Concierge chat API stopped")
     finally:
         mongo.close()
         cache.close()
