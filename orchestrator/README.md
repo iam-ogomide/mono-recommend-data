@@ -91,9 +91,9 @@ The new writer refuses non-dry-run or auto-publish execution.
 
 ## Synthetic agent playbook events
 
-The synthetic `local-gateway` worker also exposes the four implemented playbooks
+The synthetic `local-gateway` worker also exposes the implemented playbooks
 through a dedicated NATS subject: Recommendation, Identity Guardian, Income
-Insight, and Concierge. Each request selects one agent and supplies only that
+Insight, Concierge, and Repayment Coach. Each request selects one agent and supplies only that
 agent's validated synthetic facts. The orchestrator records the reviewed result
 as a subscriber-run result; it does not save or publish a recommendation.
 Reviews use enforce mode, and any draft that needs a person remains marked for
@@ -111,6 +111,9 @@ separate agent-event consumer. Then publish one sample event per desired agent:
 .\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent identity_guardian
 .\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent income_insight
 .\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent concierge
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent repayment_coach --repayment-event failed
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent repayment_coach --repayment-event reminder
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent repayment_coach --repayment-event pause
 ```
 
 The publisher requires `ORCHESTRATOR_TEST_NATS_URL` to point to the dedicated
@@ -126,6 +129,16 @@ PostgreSQL error is logged with its exception type and SQLSTATE, without
 connection details or subscriber facts. A `COMPLETED` run does not by itself
 mean that the model and reviewer succeeded: inspect `result` for template
 fallbacks, reviewer verdicts and `needs_human`.
+
+The Repayment Coach scenarios use only its fixed synthetic schedule and
+collection log. Reminder and failed-payment messages use separate gateway
+writer and reviewer clients; a rejected or unavailable review requires human
+review. Model or validation failures fail the run rather than substituting a
+message. The pause scenario returns `input_required` with fixed synthetic
+terms, does not call either model, and does not change a mandate. Its completed
+run means only that the proposal was prepared: there is no durable confirmation
+or pause execution. Results are stored in the test orchestrator database; no
+message is saved to the Manager or delivered.
 
 ```sql
 SELECT run_id, trigger, status
@@ -155,6 +168,7 @@ test token rather than receiving agent facts in the event:
 .\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent identity_guardian --subscriber
 .\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent income_insight --subscriber
 .\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent concierge --subscriber
+.\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent repayment_coach --subscriber --repayment-event failed
 ```
 
 In the publisher terminal set `ORCHESTRATOR_SYNTHETIC_DATA=1`,
@@ -171,6 +185,8 @@ The adapters map the selected synthetic record as follows:
 - Income Insight uses its existing CreditChek payload mapper.
 - Concierge receives only that subscriber's score, comparable score changes,
   and available next repayment; missing tools do not use default fixtures.
+- Repayment Coach accepts only the fixed synthetic token and uses its own
+  fixed synthetic collection and schedule fixtures, not real subscriber data.
 
 An unknown subscriber, missing required data, or mismatched history fails the
 run; no matching triggers produces `NO_TRIGGER`. Results are still persisted in

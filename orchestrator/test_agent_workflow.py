@@ -25,7 +25,7 @@ def _dispatcher():
     return AgentWorkflowDispatcher(client_factory), requested_clients
 
 
-@pytest.mark.parametrize("agent", [item.value for item in AgentPlaybook])
+@pytest.mark.parametrize("agent", [item.value for item in AgentPlaybook if item is not AgentPlaybook.REPAYMENT_COACH])
 def test_dispatch_runs_the_selected_writer_and_returns_reviewed_result(agent):
     dispatcher, clients = _dispatcher()
     result = dispatcher.dispatch(

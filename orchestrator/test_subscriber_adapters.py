@@ -143,7 +143,7 @@ def test_subscriber_income_flows_through_writer_and_reviewer():
     assert reviewed["needs_human"] is False
 
 
-@pytest.mark.parametrize("agent", [item.value for item in AgentPlaybook])
+@pytest.mark.parametrize("agent", [item.value for item in AgentPlaybook if item is not AgentPlaybook.REPAYMENT_COACH])
 def test_dispatcher_runs_each_agent_with_subscriber_adapters(agent):
     result = _dispatcher().dispatch_subscriber(agent, SYNTHETIC_SUBSCRIBER_TOKEN, sample_subscriber_adapters())
     assert result["agent"] == agent

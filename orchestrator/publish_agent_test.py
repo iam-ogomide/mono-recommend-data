@@ -46,11 +46,23 @@ SYNTHETIC_REQUESTS = {
         "question": "Why did my score drop?",
         "plan": "standard",
     },
+    AgentPlaybook.REPAYMENT_COACH.value: {"repayment_event": "failed"},
 }
 
 
-async def publish(agent: str, url: str, *, subscriber: bool = False) -> str:
+async def publish(
+    agent: str, url: str, *, subscriber: bool = False, repayment_event: str = "failed",
+) -> str:
     event_id = f"playbook-{uuid4().hex}"
+    if agent == AgentPlaybook.REPAYMENT_COACH.value:
+        payload = {"agent": agent, "repayment_event": repayment_event}
+        if subscriber:
+            payload["source"] = "synthetic_subscriber"
+    else:
+        payload = (
+            {"agent": agent, "source": "synthetic_subscriber"}
+            if subscriber else {"agent": agent, **SYNTHETIC_REQUESTS[agent]}
+        )
     event = BusEvent(
         event_id=event_id,
         source="orchestrator",
@@ -58,10 +70,7 @@ async def publish(agent: str, url: str, *, subscriber: bool = False) -> str:
         occurred_at=datetime.now(timezone.utc),
         received_at=datetime.now(timezone.utc),
         subject_token=SYNTHETIC_TOKEN,
-        payload=(
-            {"agent": agent, "source": "synthetic_subscriber"}
-            if subscriber else {"agent": agent, **SYNTHETIC_REQUESTS[agent]}
-        ),
+        payload=payload,
     )
     nc = await nats.connect(servers=url)
     try:
@@ -81,7 +90,13 @@ def main() -> None:
         "--subscriber", action="store_true",
         help="Read facts for the isolated synthetic subscriber instead of the direct sample request.",
     )
+    parser.add_argument(
+        "--repayment-event", choices=("reminder", "failed", "pause"),
+        help="Synthetic repayment scenario (repayment_coach only; default: failed).",
+    )
     args = parser.parse_args()
+    if args.repayment_event and args.agent != AgentPlaybook.REPAYMENT_COACH.value:
+        parser.error("--repayment-event requires --agent repayment_coach")
     if os.environ.get("ORCHESTRATOR_SYNTHETIC_DATA") != "1":
         raise RuntimeError("Set ORCHESTRATOR_SYNTHETIC_DATA=1 before publishing synthetic agent tests.")
     if os.environ.get("ORCHESTRATOR_AGENT_PLAYBOOK_TESTS") != "1":
@@ -91,7 +106,9 @@ def main() -> None:
         raise RuntimeError("Set ORCHESTRATOR_TEST_NATS_URL to a dedicated test NATS server.")
     if url == os.environ.get("NATS_URL"):
         raise RuntimeError("Synthetic agent tests require a separate NATS server.")
-    run_id = asyncio.run(publish(args.agent, url, subscriber=args.subscriber))
+    run_id = asyncio.run(publish(
+        args.agent, url, subscriber=args.subscriber, repayment_event=args.repayment_event or "failed",
+    ))
     print(f"Synthetic agent request published; run_id={run_id}")
 
 

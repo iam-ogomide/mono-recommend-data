@@ -10,6 +10,9 @@ from agents.policy_reviewer import agent as policy
 from agents.recommendation import agent as recommendation
 from core import TriggerFacts
 from .subscriber_adapters import SyntheticSubscriberAdapters
+from .repayment_workflow import PROMPT_VERSION as REPAYMENT_PROMPT_VERSION
+from .repayment_workflow import REVIEW_PROMPT_VERSION as REPAYMENT_REVIEW_PROMPT_VERSION
+from .repayment_workflow import SyntheticRepaymentWorkflow
 
 
 class AgentPlaybook(str, Enum):
@@ -17,6 +20,7 @@ class AgentPlaybook(str, Enum):
     IDENTITY_GUARDIAN = "identity_guardian"
     INCOME_INSIGHT = "income_insight"
     CONCIERGE = "concierge"
+    REPAYMENT_COACH = "repayment_coach"
 
 
 class AgentWorkflowDispatcher:
@@ -49,11 +53,23 @@ class AgentWorkflowDispatcher:
         self.concierge_reviewer = concierge.ConciergeReviewer(
             client_factory("reviewer", policy.REVIEWER_PROMPT_VERSION)
         )
+        self.repayment_workflow = SyntheticRepaymentWorkflow(
+            client_factory("repayment_coach", REPAYMENT_PROMPT_VERSION),
+            client_factory("reviewer", REPAYMENT_REVIEW_PROMPT_VERSION),
+        )
 
-    def dispatch(self, agent_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(
+        self, agent_name: str, payload: dict[str, Any], *,
+        subject_token: str | None = None, run_id: str | None = None,
+    ) -> dict[str, Any]:
         agent = AgentPlaybook(agent_name)
         request = dict(payload)
         request.pop("agent", None)
+
+        if agent is AgentPlaybook.REPAYMENT_COACH:
+            if set(request) != {"repayment_event"} or not isinstance(request["repayment_event"], str):
+                raise ValueError("INVALID_REPAYMENT_TEST_REQUEST")
+            return self.repayment_workflow.run(request["repayment_event"], subject_token or "", run_id or "")
 
         if agent is AgentPlaybook.RECOMMENDATION:
             bureau = request.pop("bureau")
@@ -100,8 +116,12 @@ class AgentWorkflowDispatcher:
         *,
         question: str = "Why did my score drop?",
         summary: str = "",
+        run_id: str | None = None,
+        repayment_event: str = "failed",
     ) -> dict[str, Any]:
         agent = AgentPlaybook(agent_name)
+        if agent is AgentPlaybook.REPAYMENT_COACH:
+            return self.repayment_workflow.run(repayment_event, token, run_id or "")
         if agent is AgentPlaybook.RECOMMENDATION:
             requests = adapters.recommendation(token)
         elif agent is AgentPlaybook.IDENTITY_GUARDIAN:

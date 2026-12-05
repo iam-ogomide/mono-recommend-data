@@ -195,7 +195,10 @@ def make_agent_test_worker(
         source = request.get("source")
         if source is not None and source != "synthetic_subscriber":
             raise Reject("UNKNOWN_AGENT_TEST_SOURCE")
-        if source == "synthetic_subscriber" and set(request) != {"agent", "source"}:
+        if source == "synthetic_subscriber" and agent is AgentPlaybook.REPAYMENT_COACH:
+            if set(request) != {"agent", "source", "repayment_event"}:
+                raise Reject("INVALID_SYNTHETIC_SUBSCRIBER_REQUEST")
+        elif source == "synthetic_subscriber" and set(request) != {"agent", "source"}:
             raise Reject("INVALID_SYNTHETIC_SUBSCRIBER_REQUEST")
 
         def process_subscriber(*context: Any) -> dict[str, Any]:
@@ -205,6 +208,12 @@ def make_agent_test_worker(
                 run_id,
             ):
                 raise ValueError("AGENT_EVENT_CONTEXT_MISMATCH")
+            if agent is AgentPlaybook.REPAYMENT_COACH:
+                request_without_source = {key: value for key, value in request.items() if key != "source"}
+                return dispatcher.dispatch(
+                    agent.value, request_without_source,
+                    subject_token=event.subject_token, run_id=run_id,
+                )
             if source == "synthetic_subscriber":
                 return dispatcher.dispatch_subscriber(agent.value, event.subject_token, adapters)
             return dispatcher.dispatch(agent.value, request)

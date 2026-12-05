@@ -51,7 +51,7 @@ cd "C:\Users\mide\Desktop\recommend-random\V1-random\recommendation-engine"
 import os
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(dotenv_path=".env")
 names = [
     "MONGO_URI", "MONGO_DB", "SUBSCRIBERS_COLLECTION",
     "REPORT_SOURCE_COLLECTION", "NATS_URL", "ORCHESTRATOR_DATABASE_URL",
@@ -233,7 +233,7 @@ from dotenv import load_dotenv
 from pymongo import MongoClient
 from cost_tracker.db import get_connection
 
-load_dotenv()
+load_dotenv(dotenv_path=".env")
 for label, uri in (
     ("Main MongoDB", os.environ["MONGO_URI"]),
     ("Report MongoDB", os.getenv("REPORT_MONGO_URI") or os.environ["MONGO_URI"]),
@@ -453,8 +453,14 @@ enabled and a trigger fires:
 A template draft or an unavailable/skipped reviewer is not a successful
 model-and-reviewer result.
 
-In DBeaver, connect to the orchestrator database and replace `<run-id>` with the
-printed run ID:
+Results can contain credit facts and subscriber tokens. Keep them private and
+remove identifiers and connection details before sharing output.
+
+### A. Check whether a subscriber was selected
+
+In DBeaver, connect to the **orchestrator database and schema** used by the
+worker. Replace `<run-id>` in each query below with the ID printed by the
+publisher:
 
 ```sql
 SELECT run_id, run_date, status, due_count, skipped_count
@@ -462,19 +468,71 @@ FROM orchestrator_runs
 WHERE run_id = '<run-id>';
 ```
 
+| Result | Meaning |
+|---|---|
+| No row | Check the run ID, worker logs, NATS address, and database and schema. Publishing does not itself mean the worker completed the run. |
+| `due_count = 0` | No subscriber was selected for processing. The run can still be `COMPLETED` and llama-server will not be called for a subscriber. |
+| `due_count > 0` | The number of subscribers selected for processing; inspect their results below. |
+| `skipped_count > 0` | Selected subscriber runs were skipped or failed; check the subscriber results and reasons. |
+| `status = COMPLETED` | Processing finished without a failed subscriber run; this does not prove a trigger fired or the model and reviewer succeeded. |
+| `status = FAILED` | The run failed; inspect subscriber reasons and worker logs. |
+
+`skipped_count` counts skipped or failed **selected subscriber runs**, not
+every subscriber excluded during initial selection. If `due_count` is zero,
+check the decision log below for selection skips. If it is also empty, the
+selected subscriber may simply not be due on the chosen date: check the
+configured ID and `cycle_day` or `next_run_date` from step 7.
+
+### B. Inspect each selected subscriber
+
 ```sql
-SELECT status, reason, result
+SELECT status, reason, jsonb_pretty(result) AS result
 FROM orchestrator_subscriber_runs
 WHERE run_id = '<run-id>';
 ```
 
+Each row is one selected subscriber. `reason` describes a failed subscriber
+run; for non-error outcomes, look inside `result.reasons` instead.
+`result` can be `NULL` if processing failed before producing a result.
+
+| Result field | Meaning |
+|---|---|
+| Subscriber `status = SKIPPED` | Evaluation was skipped, suppressed, or had no trigger; inspect `result.outcome` and `result.reasons`. |
+| Subscriber `status = FAILED` | Processing failed; inspect `reason`, `result.reasons` if present, and the worker logs. |
+| `outcome: NO_TRIGGER` | Facts were evaluated, but no trigger fired, so no recommendation was generated. |
+| `outcome: SUPPRESSED` | Triggers fired, but sending limits blocked them; inspect `suppressed` and `reasons`. |
+| `outcome: SKIPPED` | Evaluation could not proceed; `reasons` explains where it stopped. |
+| `outcome: ERROR` | Processing encountered an error; inspect `reasons` and the worker logs. |
+| `outcome: SENT` with `DRY_RUN_NOTHING_SAVED` | The dry-run path finished writing the recommendation; despite the name, nothing was saved or sent. |
+| `outcome: DRAFTED` with `DRAFTS_SAVED_NOT_PUBLISHED` | The optional Manager saved drafts for review; they were not published. |
+| `triggers_fired` | Rules that matched the subscriber's facts. |
+| `triggers_sent` | Triggers processed by the non-draft-storage path; in this dry run, this does **not** mean delivery. |
+| `triggers_drafted` | Triggers saved to the optional Manager draft store. |
+| `notes` containing `REVIEW:<trigger>:pass` | The shadow reviewer passed that trigger's draft. `reject`, `unavailable`, or `skipped` is not a successful pass. |
+| `used_template: true` | The result was flagged for review; it can reflect template fallback or a review flag, so do not treat it alone as proof of the draft's origin. |
+
+For model origin, use the worker preview or, if draft storage was enabled, the
+stored draft's `reviewed` JSON below. An empty `triggers_fired` or a skip before
+the writer explains why the model may not have been called.
+
+### C. Inspect decisions, including selection skips
+
 ```sql
-SELECT decision
+SELECT jsonb_pretty(decision) AS decision
 FROM orchestrator_decision_log
 WHERE run_id = '<run-id>';
 ```
 
-If draft storage was enabled, check the Manager in the orchestrator database:
+This includes decisions for processed subscribers and recorded initial
+selection skips. Check `outcome`, `reasons`, `triggers_fired`, `suppressed`
+and `notes`. A subscriber who is **not due** is not checked and normally has
+no decision row. If there are no rows, compare the ID, date and database with
+the run query; an empty decision log does not prove a model call occurred.
+
+### D. Check optional saved drafts
+
+If `ORCHESTRATOR_SAVE_DRAFTS=1` was set before the worker started, check the
+Manager in the orchestrator database:
 
 ```sql
 SELECT draft_id, cycle_date, subscriber_token, trigger_code, status, revision,
@@ -482,6 +540,26 @@ SELECT draft_id, cycle_date, subscriber_token, trigger_code, status, revision,
 FROM recommendation_drafts
 WHERE run_id = '<run-id>';
 ```
+
+`draft` means awaiting local review; `approved` is local approval, not delivery;
+`discarded` is not available for approval. `shadow_verdict` records the
+reviewer's result and `review_stale` indicates whether later edits made that
+review stale. An empty result is expected if draft storage was not enabled, or
+if processing produced no saved draft.
+
+To see the stored model origin and full review for a saved draft:
+
+```sql
+SELECT draft_id, reviewed->'draft'->>'origin' AS origin,
+       jsonb_pretty(reviewed->'review') AS review
+FROM recommendation_drafts
+WHERE run_id = '<run-id>';
+```
+
+`origin = model` and a reviewer `pass` demonstrate a model-generated draft and
+a successful shadow review for that saved draft. A template or reviewer
+`reject`, `unavailable`, or `skipped` does not. Shadow review does not
+automatically block approval.
 
 For private local review, in a separate terminal with the same database
 settings in `.env` or its environment, run:
@@ -527,7 +605,9 @@ WHERE d.run_id = '<run-id>'
 ORDER BY e.occurred_at;
 ```
 
-Check model attempts and their CPU measurements in the same database:
+### E. Check model calls and cost receipts
+
+Check model attempts and their CPU measurements in the orchestrator database:
 
 ```sql
 SELECT event_id, agent, model, ok, reason, input_tokens, output_tokens,
@@ -537,6 +617,13 @@ WHERE run_id = '<run-id>'
 ORDER BY occurred_at;
 ```
 
+`agent` distinguishes the writer from the reviewer. `ok` and `reason` describe
+the gateway attempt; a successful gateway call alone does not prove the
+agent accepted the answer or that the reviewer passed it. `cpu_seconds = NULL`
+means no CPU measurement was available, so no cost receipt was created for
+that attempt. An empty result can mean no call was made **or** metering failed;
+check the decision and worker warnings.
+
 Check this run's pending receipt count in the orchestrator database:
 
 ```sql
@@ -545,6 +632,10 @@ FROM model_usage_outbox o
 JOIN model_usage m ON m.event_id = o.event_id
 WHERE m.run_id = '<run-id>' AND o.delivered_at IS NULL;
 ```
+
+`pending_receipts > 0` means saved receipts have not yet been published to
+NATS. A count of zero does not prove a ledger entry exists: no receipt may
+have been created, or it may have been published but not yet processed.
 
 In the Cost Tracker database, query the priced ledger:
 
@@ -568,6 +659,12 @@ ORDER BY received_at DESC
 LIMIT 20;
 ```
 
+These are the most recent rejected receipts across runs, not necessarily
+receipts for this run. Compare event IDs with `model_usage` and avoid sharing
+the output.
+
+### F. Check audit events
+
 In the audit database, check model tool calls and the run outcome:
 
 ```sql
@@ -576,6 +673,10 @@ FROM audit_log
 WHERE run_id = '<run-id>'
 ORDER BY seq;
 ```
+
+Look for `model_gateway` actions and `run_finished`. Workflow audit and model
+usage are best-effort in this development test, so missing audit rows do not
+prove that no work occurred. Check the worker warnings as well.
 
 An empty model-usage result can mean no model was called. Check the worker
 terminal for missing measurement, CPU, receipt or audit warnings: the dry run
