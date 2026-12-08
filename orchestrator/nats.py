@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import asyncio
 import logging
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
@@ -21,6 +22,7 @@ from .store import OrchestratorStore
 
 if TYPE_CHECKING:
     from .agent_workflow import AgentWorkflowDispatcher
+    from .observability import WorkflowObservability
 
 ORCHESTRATOR_EVENT_TYPE = "orchestrator.daily.requested"
 ORCHESTRATOR_DURABLE = "recommendation-orchestrator"
@@ -169,6 +171,7 @@ def make_agent_test_worker(
     dispatcher: "AgentWorkflowDispatcher",
     *,
     publisher: EventPublisher | None = None,
+    observability: "WorkflowObservability | None" = None,
 ) -> EventWorker:
     from .agent_workflow import AgentPlaybook
     from .subscriber_adapters import sample_subscriber_adapters
@@ -208,15 +211,20 @@ def make_agent_test_worker(
                 run_id,
             ):
                 raise ValueError("AGENT_EVENT_CONTEXT_MISMATCH")
-            if agent is AgentPlaybook.REPAYMENT_COACH:
-                request_without_source = {key: value for key, value in request.items() if key != "source"}
-                return dispatcher.dispatch(
-                    agent.value, request_without_source,
-                    subject_token=event.subject_token, run_id=run_id,
-                )
-            if source == "synthetic_subscriber":
-                return dispatcher.dispatch_subscriber(agent.value, event.subject_token, adapters)
-            return dispatcher.dispatch(agent.value, request)
+            measurement = (
+                observability.subscriber(run_id, event.subject_token, adapters.plan(event.subject_token).value)
+                if observability is not None else nullcontext()
+            )
+            with measurement:
+                if agent is AgentPlaybook.REPAYMENT_COACH:
+                    request_without_source = {key: value for key, value in request.items() if key != "source"}
+                    return dispatcher.dispatch(
+                        agent.value, request_without_source,
+                        subject_token=event.subject_token, run_id=run_id,
+                    )
+                if source == "synthetic_subscriber":
+                    return dispatcher.dispatch_subscriber(agent.value, event.subject_token, adapters)
+                return dispatcher.dispatch(agent.value, request)
 
         service = OrchestratorService(
             store,

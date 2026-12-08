@@ -60,12 +60,22 @@ def build_chat() -> tuple[SyntheticConciergeChat, MongoClient, redis.Redis]:
             ).fetchone()
             if not row or not all(row):
                 raise RuntimeError("Apply orchestrator/schema.sql to the test PostgreSQL database.")
-        gateway = _local_gateway_runtime()
+        observability = None
+        if os.environ.get("ORCHESTRATOR_AGENT_COST_TRACKING") == "1":
+            from cost_tracker.model_usage import PostgresModelUsage
+            from orchestrator.observability import WorkflowObservability
+
+            observability = WorkflowObservability(None, PostgresModelUsage(lambda: psycopg.connect(dsn)))
+            logger.warning("Synthetic chat model metering is best-effort; costs are estimates.")
+        gateway = _local_gateway_runtime(
+            observability, measure_cpu=observability is not None, allow_synthetic_gemini=True
+        )
         chat = SyntheticConciergeChat(
             PostgresOrchestratorStore(lambda: psycopg.connect(dsn)),
             AgentWorkflowDispatcher(gateway.client),
             sample_subscriber_adapters(),
             EncryptedChatHistory(mongo[mongo_db]["synthetic_concierge_sessions"], cache, key),
+            observability=observability,
         )
     except Exception:
         mongo.close()

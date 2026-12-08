@@ -214,6 +214,14 @@ Open a new PowerShell terminal for the Cost Tracker. First check the local
 NATS port (if NATS is remote, test its actual host and port instead):
 
 ```powershell
+& "C:\Users\mide\Desktop\nats-server\nats-server.exe" `
+>>   -js -p 4222 `
+>>   -sd "$env:TEMP\recommendation-agent-test-nats
+
+& "C:\Users\mide\Desktop\nats-server\nats-server.exe" `                                                                          
+>>   -js -a 127.0.0.1 -p 4222 `
+>>   -sd "$env:LOCALAPPDATA\CreditCliq-nats"
+
 cd "C:\Users\mide\Desktop\recommend-random\V1-random\recommendation-engine"
 Test-NetConnection 127.0.0.1 -Port 4222
 ```

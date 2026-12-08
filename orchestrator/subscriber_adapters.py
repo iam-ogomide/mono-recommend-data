@@ -66,6 +66,9 @@ class SyntheticSubscriberAdapters:
             raise SubscriberDataUnavailable("SYNTHETIC_SUBSCRIBER_NOT_FOUND")
         return record
 
+    def plan(self, token: str) -> PlanTier:
+        return self._subscriber(token).plan
+
     def _snapshots(self, record: SyntheticSubscriber) -> tuple[BureauSnapshot, BureauSnapshot | None]:
         current, previous = record.current, record.previous
         if current is None or current.score is None or current.subscriber_id != record.subscriber_id:

@@ -10,17 +10,19 @@ The flow is:
 
 1. A publisher sends a synthetic request to a dedicated NATS JetStream server.
 2. The orchestrator records the run in a test PostgreSQL database.
-3. The selected agent and its independent reviewer use the local model gateway
-   and llama-server. Repayment pause proposals do not call a model.
+3. The selected agent and its independent reviewer use the model gateway and
+   llama-server. Optionally, the gateway can fall back to Gemini for synthetic
+   tests. Repayment pause proposals do not call a model.
 4. The result remains in the test database. Nothing is delivered to a
    subscriber or saved to the Recommendation Manager.
 
-**Use only dedicated test resources and synthetic data.** The worker and
-publisher can create or update JetStream streams. The worker also initializes
+**Use synthetic data and dedicated test resources.** The worker and publisher
+can create or update JetStream streams. The worker also initializes
 MongoDB-backed components, and PostgreSQL stores run results. The chat test
 writes encrypted sessions to MongoDB and an encrypted cache to Redis. Do not
-point these tests at shared or production resources, and do not enter real
-subscriber data.
+enter real subscriber data. If explicitly approved, the optional Cost Tracker
+and chat cache can instead use existing PostgreSQL/Redis services as described
+below; test receipts, counters and cache entries will be written there.
 
 These are development test paths, not production integrations. Real event
 sources, subscriber authentication, consent, scoped authorization, policy and
@@ -28,8 +30,10 @@ budget enforcement are not implemented here. Connection-string comparisons
 cannot detect all aliases of the same service; confirm isolation yourself.
 
 Commands assume Windows PowerShell, this project root, and the project's
-`.venv`. Each terminal has separate environment variables. Never paste secrets,
-connection strings or real subscriber data into chat or logs.
+`.venv`. Each terminal has separate environment variables; commands in one do
+not configure another. Environment variables already set in a terminal take
+precedence over `.env`. Never paste secrets, connection strings or real
+subscriber data into chat or logs.
 
 ## 1. Prepare dedicated test services
 
@@ -41,11 +45,14 @@ Have the following ready before proceeding:
 | NATS | Dedicated server with JetStream enabled; this guide uses `127.0.0.1:5222` |
 | PostgreSQL | Dedicated test database, separate from the existing orchestrator database |
 | MongoDB | Dedicated test database; no real subscribers, reports or repayment records |
-| Redis | Dedicated test instance or isolated test database, only for the optional chat |
+| Cost Tracker PostgreSQL and Redis | Dedicated test services recommended; existing services may be used only with approval and understanding of test writes |
+| Chat Redis | Dedicated test instance recommended; an approved existing Redis instance can be used for synthetic chat cache |
 
 Use the actual dedicated NATS address and port throughout if different.
 `5222` is an example, not the existing-data guide's `4222`.
 Do not start, stop, reconfigure or reuse a shared service without approval.
+If an API key or password is exposed, revoke or rotate it and update your
+local configuration.
 
 Check that your virtual environment contains the dependencies:
 
@@ -89,8 +96,8 @@ API key, as in section 4 of the
 open.
 
 The worker embeds the model gateway and calls this local server directly.
-There is **no need to start the separate gateway HTTP server**, Cost Tracker,
-or a vault for the tests in this guide. The local model and reviewer may take
+There is **no need to start the separate gateway HTTP server** or a vault.
+Cost Tracker is needed only if you enable metering in step 4A. The local model and reviewer may take
 time to respond, and model output can fail validation.
 
 ## 4. Configure and start the agent worker
@@ -181,7 +188,114 @@ port instead. Confirm that the PostgreSQL database and schema match step 2.
 The model check is readiness/authentication, not proof that generated answers
 will pass validation. Redact connection details if sharing an error.
 
-Start the worker:
+### 4A. Optional: enable cost tracking before starting the worker
+
+To estimate model costs for synthetic agent requests and Concierge chat, first
+review and run [create_model_usage.sql](./cost_tracker/sql/create_model_usage.sql)
+in the **test orchestrator database** used by the worker and chat API.
+Verify both tables in that same database and schema:
+
+```sql
+SELECT current_database(), current_schema(),
+       to_regclass('model_usage') AS model_usage,
+       to_regclass('model_usage_outbox') AS model_usage_outbox;
+```
+
+Both table columns must be non-`NULL`. In the **Cost Tracker database**, check
+the schema and, if needed, review and apply these scripts in order:
+
+1. [create_ledger.sql](./cost_tracker/sql/create_ledger.sql)
+2. [add_ledger_run_id.sql](./cost_tracker/sql/add_ledger_run_id.sql)
+3. [create_bad_receipts.sql](./cost_tracker/sql/create_bad_receipts.sql)
+
+The second file alters an existing ledger. Do not apply schema changes to shared
+databases without approval. A dedicated test Cost Tracker database and Redis
+instance are recommended. If approved, you can instead use the existing
+`DB_*` and `REDIS_*` settings from `.env`: synthetic receipts will be written
+to that ledger and its Redis counters, mixing test and existing data.
+Use the same dedicated test NATS server as the agent worker; the consumer can
+create or update its streams.
+
+In the **agent worker terminal**, identify the dedicated llama-server process:
+
+```powershell
+Get-Process -Name "llama-server" | Select-Object Id, ProcessName
+```
+
+Set its actual ID below. If multiple servers are listed, identify the one
+serving this test; if it restarts, update the ID and restart the worker and
+chat API.
+
+```powershell
+$env:ORCHESTRATOR_LLAMA_PID = "<actual-llama-server-process-id>"
+$env:ORCHESTRATOR_AGENT_COST_TRACKING = "1"
+```
+
+The existing Granite and external-token rates are **placeholders**: the
+recorded amounts are estimates, not actual costs or charges. CPU is measured for the whole process.
+Do not run agent requests, chat, or other model clients concurrently against
+that server; overlapping calls or work continuing after a timeout can distort
+the estimate. A missing CPU measurement is warned about, not priced as zero.
+
+Open a **separate PowerShell terminal** for the Cost Tracker. Configure its
+`DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `REDIS_HOST`, and
+`REDIS_PASSWORD` in `.env`, plus optional `DB_PORT`, `DB_SSLMODE`,
+`REDIS_PORT`, `REDIS_USERNAME`, and `REDIS_SSL`. For dedicated services, set
+their values in this terminal instead. For approved existing services, leave
+the existing `.env` values in place. Check for stale terminal overrides:
+explicit terminal variables take precedence over `.env`.
+
+Set a positive `USD_TO_NGN` in `.env` or this terminal even though the default
+local model price is in naira. Point `NATS_URL` to the **same test NATS server**
+as `ORCHESTRATOR_TEST_NATS_URL` in the worker terminal:
+
+```powershell
+cd "C:\Users\mide\Desktop\recommend-random\V1-random\recommendation-engine"
+$env:NATS_URL = "nats://127.0.0.1:5222"
+$env:COST_TRACKER_EXISTING_STREAMS = "0"
+.\.venv\Scripts\python.exe -m cost_tracker.run_worker
+```
+
+Wait for `Cost Tracker ready` and leave this terminal open. This consumer's
+Redis configuration uses its default database. `COST_TRACKER_EXISTING_STREAMS=0`
+allows it to create or update streams on the dedicated test NATS server.
+
+### 4B. Optional: enable Gemini fallback for synthetic tests
+
+Complete step 4A if you want to verify model routes and estimated costs in
+PostgreSQL. Gemini can incur real charges even though this test uses synthetic
+data. The placeholder prices and per-process gateway limits are **not**
+production billing or budget controls. There is no user model selector.
+
+In the **agent worker terminal**, before starting it, set an exact Gemini
+model ID available to your Google project and enter its API key securely:
+
+```powershell
+$env:ORCHESTRATOR_SYNTHETIC_GEMINI = "1"
+$env:GEMINI_MODEL = "<exact-gemini-model-id>"
+$secret = Read-Host "Gemini API key" -AsSecureString
+$env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new("", $secret).Password
+Remove-Variable secret
+```
+
+The worker checks the local model at startup. After that, it tries local first
+and can use Gemini on local errors, invalid JSON, or recognized agent retries.
+Gemini is not guaranteed to be called on every request. This setting also
+requires the synthetic backend and confirmation flags in step 4; it does not
+enable Gemini for existing-data testing. Never enter real subscriber facts
+or private questions into any synthetic event or chat: the identifier scan
+does not guarantee removal of all sensitive information.
+
+To confirm fallback deliberately, start the worker as described below, then
+stop **only your dedicated test llama-server**, using Ctrl+C in its terminal.
+Publish the Income Insight request in section 5C and inspect its run ID in
+section 6. With metering enabled, look for a failed local attempt followed by
+an `external` attempt. An external row with `ok = true` shows a gateway
+response, not necessarily a passing reviewer verdict. Restore the dedicated
+server after testing. If CPU metering is enabled, restart the worker with the
+new server PID; the old PID cannot measure the restarted process.
+
+### Start the agent worker
 
 ```powershell
 .\.venv\Scripts\python.exe -m orchestrator.run_worker
@@ -190,6 +304,10 @@ Start the worker:
 Wait for `Worker ready` with `backend=local-gateway` and
 `agent_playbooks=True`. Leave this terminal open. The worker uses the dedicated
 agent-test subject; the existing-data worker and its subject are separate.
+If step 4A is enabled, also look for `Synthetic agent model metering is
+best-effort` at startup. Without that warning, this worker will not publish
+the synthetic usage outbox. Set the metering variables in this terminal and
+restart the worker if needed.
 
 ## 5. Publish agent requests
 
@@ -302,17 +420,81 @@ top level. Repayment returns `draft` and `review` at the top level; its draft
 does not have an `origin` field. For a pause, inspect
 `draft.kind: pause_proposal` and `draft.status: input_required` instead.
 
-The playbook gateway's usage events remain in memory and are not delivered to
-the Cost Tracker. These results do not prove delivery, production access
-controls, or live collection-log integration.
+When cost tracking is disabled, playbook usage remains in memory. When enabled
+in step 4A, query the **test orchestrator database**:
+
+```sql
+SELECT event_id, agent, model, route, ok, reason, cpu_seconds, input_tokens, output_tokens
+FROM model_usage
+WHERE run_id = '<run-id>'
+ORDER BY occurred_at;
+```
+
+Writer and reviewer attempts are separate rows; `ok` reports the gateway
+attempt, not the review verdict. No model call means no model cost row, as
+with a pause proposal. A missing CPU measurement has `cpu_seconds = NULL` and
+does not create a local receipt. External input and output tokens create
+separate receipts when reported; missing counts are not priced as zero.
+Recording is best-effort: inspect worker logs
+for `Model usage record missing` or CPU warnings; unsaved measurements cannot
+be replayed.
+
+Check saved receipts and whether the worker published them:
+
+```sql
+SELECT receipt->>'item' AS item, receipt->>'quantity' AS quantity,
+       delivered_at IS NOT NULL AS delivered
+FROM model_usage_outbox
+WHERE receipt->>'run_id' = '<run-id>';
+```
+
+`delivered = false` means the receipt is saved but the worker has not
+published it. Start or restart the cost-enabled agent worker against the same
+test orchestrator PostgreSQL database and test NATS server; saved receipts can
+then be retried without repeating the chat. `delivered = true` means NATS
+accepted it, not that the Cost Tracker priced it.
+
+Then connect to the **configured Cost Tracker PostgreSQL database** and inspect
+the estimates:
+
+```sql
+SELECT event_id, agent, item, quantity, unit, cost_ngn
+FROM cost_ledger
+WHERE run_id = '<run-id>'
+ORDER BY occurred_at;
+```
+
+For the total estimated cost of that run, including reviewer calls:
+
+```sql
+SELECT run_id, count(*) AS priced_receipts, sum(cost_ngn) AS estimated_cost_ngn
+FROM cost_ledger
+WHERE run_id = '<run-id>'
+GROUP BY run_id;
+```
+
+No row means no receipt for the run has reached the ledger; it does not mean
+the cost was zero.
+
+A delivered receipt alone does not prove a ledger row exists. If an expected
+row is missing, inspect both workers' logs and the Cost Tracker `bad_receipts`
+table.
+The tracker prices each writer/reviewer attempt separately. An external
+attempt can create two ledger rows, one each for input and output; join by run
+ID to attribute reviewer rows to the requesting workflow.
+
+These results do not prove delivery, production access controls, or live
+collection-log integration.
 
 ## 7. Optional: interactive synthetic Concierge chat
 
 This is a separate local API and CLI, not the NATS playbook event. It uses the
 same local llama-server and a dedicated test PostgreSQL database, plus a
-separate test MongoDB database and test Redis instance/database. It stores
+separate test MongoDB database and a Redis instance. It stores
 encrypted synthetic conversation turns in MongoDB and a short-lived encrypted
-cache in Redis. Do not enter real subscriber facts.
+cache in Redis. Use dedicated Redis unless reuse of an existing instance has
+been approved; the cache uses `synthetic-chat:` keys. Do not enter real
+subscriber facts.
 
 ### Start the chat API
 
@@ -334,8 +516,6 @@ $secret = Read-Host "Dedicated test PostgreSQL URL" -AsSecureString
 $env:ORCHESTRATOR_TEST_DATABASE_URL = [System.Net.NetworkCredential]::new("", $secret).Password
 $secret = Read-Host "Dedicated test MongoDB URI" -AsSecureString
 $env:CHAT_TEST_MONGO_URI = [System.Net.NetworkCredential]::new("", $secret).Password
-$secret = Read-Host "Dedicated test Redis URL" -AsSecureString
-$env:CHAT_TEST_REDIS_URL = [System.Net.NetworkCredential]::new("", $secret).Password
 $secret = Read-Host "llama-server API key" -AsSecureString
 $env:LLAMA_API_KEY = [System.Net.NetworkCredential]::new("", $secret).Password
 $secret = Read-Host "Test chat API key" -AsSecureString
@@ -344,7 +524,54 @@ $secret = Read-Host "Test chat encryption key" -AsSecureString
 $env:CHAT_ENCRYPTION_KEY = [System.Net.NetworkCredential]::new("", $secret).Password
 Remove-Variable secret
 
+```
+
+For chat cost estimates, before starting the API set these in **this terminal**,
+using the same dedicated server ID as step 4A:
+
+```powershell
+$env:ORCHESTRATOR_AGENT_COST_TRACKING = "1"
+$env:ORCHESTRATOR_LLAMA_PID = "<actual-llama-server-process-id>"
+```
+
+Use the same test orchestrator PostgreSQL database as
+the cost-enabled agent worker. Chat saves measurements and outbox receipts;
+the agent worker publishes them and the test Cost Tracker prices them. If
+the worker is down, saved receipts remain pending until it restarts with cost
+tracking enabled. Use each CLI turn's `run_id` with the SQL in section 6.
+To allow Gemini for this synthetic chat, separately set
+`ORCHESTRATOR_SYNTHETIC_GEMINI`, `GEMINI_MODEL`, and `GEMINI_API_KEY` in the
+chat API terminal as in step 4B. Do not enter real or private questions.
+
+For a dedicated Redis URL, enter it securely and start the API:
+
+```powershell
+$secret = Read-Host "Redis URL for synthetic chat" -AsSecureString
+$env:CHAT_TEST_REDIS_URL = [System.Net.NetworkCredential]::new("", $secret).Password
+Remove-Variable secret
 .\.venv\Scripts\python.exe -m orchestrator.chat_api
+```
+
+Alternatively, if approved to use the existing Redis settings from `.env`, use
+this command **instead**. It builds the required URL in the API process without
+printing credentials. The chat API key is separate from the Redis password:
+
+```powershell
+@'
+import os
+import runpy
+from urllib.parse import quote
+from dotenv import load_dotenv
+load_dotenv(dotenv_path=".env")
+scheme = "rediss" if os.getenv("REDIS_SSL", "false").lower() == "true" else "redis"
+host = os.environ["REDIS_HOST"]
+host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+port = os.getenv("REDIS_PORT", "6379")
+username = quote(os.getenv("REDIS_USERNAME", ""), safe="")
+password = quote(os.environ["REDIS_PASSWORD"], safe="")
+os.environ["CHAT_TEST_REDIS_URL"] = f"{scheme}://{username}:{password}@{host}:{port}/0"
+runpy.run_module("orchestrator.chat_api", run_name="__main__")
+'@ | .\.venv\Scripts\python.exe -
 ```
 
 Wait for `Synthetic Concierge chat API ready` and leave this terminal open.
@@ -388,9 +615,11 @@ with the same API and encryption-key configuration.
 
 ## 8. Troubleshooting and stopping
 
-- **NATS connection refused:** check the dedicated host and port, JetStream,
+- **NATS connection refused or timed out:** check the dedicated host and port, JetStream,
   and that the server is running. Stop a retrying publisher with Ctrl+C and
-  correct the address; do not reconfigure a shared server.
+  correct the address; do not reconfigure a shared server. The synthetic worker
+  uses `ORCHESTRATOR_TEST_NATS_URL` only when
+  `ORCHESTRATOR_MODEL_BACKEND=local-gateway`; `legacy` mode uses `NATS_URL`.
 - **Worker cannot start:** check the synthetic flags, separate test URLs,
   distinct collection names, MongoDB connectivity, PostgreSQL schema, and
   llama-server readiness/key. If `.env` contains report or repayment settings,
@@ -406,10 +635,19 @@ with the same API and encryption-key configuration.
   `NO_TRIGGER`, or pause proposal is not evidence of a successful model and
   reviewer pair.
 - **Chat cannot start or connect:** verify the API terminal's startup message,
-  dedicated PostgreSQL/MongoDB/Redis services, API keys, and `CHAT_PORT` in
+  PostgreSQL/MongoDB/Redis services, API keys, and `CHAT_PORT` in
   both terminals. A wrong API key receives `401`.
+- **`Model usage record missing: ... UndefinedTable`:** check both
+  `model_usage` tables in the chat/worker's test orchestrator database as in
+  step 4A. Unsaved measurements cannot be replayed; after fixing the schema,
+  run a new request.
+- **Usage rows exist but Cost Tracker has no rows:** check the outbox and
+  `delivered` status in section 6. The cost-enabled agent worker publishes
+  chat receipts; the chat API does not. Check its startup warning, same test
+  PostgreSQL database, same test NATS server, and delivery warnings. If
+  delivered, check the Cost Tracker logs and `bad_receipts`.
 
-When finished, stop only the worker, chat API and llama-server processes you
+When finished, stop only the worker, chat API, test Cost Tracker and llama-server processes you
 started for this test with Ctrl+C in their own terminals. Leave shared services
 alone. Test runs, streams and encrypted chat sessions persist in the dedicated
 services; follow your approved test-data retention process rather than deleting

@@ -140,6 +140,127 @@ def test_model_usage_writes_measurement_and_cost_receipt_together():
         usage.record(event, "test-run", "08031234567", "PRO")
 
 
+def test_external_usage_creates_separate_priced_token_receipts():
+    from cost_tracker.model_usage import PostgresModelUsage
+    from cost_tracker.pricing import load_prices, price_event
+    from cost_tracker.usage_event import UsageEvent
+
+    class Connection:
+        def __init__(self):
+            self.queries = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, values):
+            self.queries.append((sql, values))
+
+    conn = Connection()
+    event = {
+        "event_id": "event-1", "ts": "2026-11-20T09:00:00+00:00",
+        "agent": "reviewer", "model_version": "gemini-test",
+        "route": "external", "ok": True, "reason": "after:local_error:RuntimeError",
+        "input_tokens": 2000, "output_tokens": 500, "latency_ms": 1500,
+    }
+    usage = PostgresModelUsage(lambda: conn)
+    usage.record(event, "test-run", "subtok_" + "ab12" * 6, "standard")
+    receipts = [UsageEvent.model_validate_json(values[1]) for sql, values in conn.queries
+                if "INSERT INTO model_usage_outbox" in sql]
+    assert [(r.event_id, r.item, r.quantity) for r in receipts] == [
+        ("event-1-input", "external-llm:input", 2000),
+        ("event-1-output", "external-llm:output", 500),
+    ]
+    assert [str(price_event(r, load_prices(), 1500)["cost_ngn"]) for r in receipts] == [
+        "9.0000", "11.2500",
+    ]
+    assert all(r.run_id == "test-run" and r.agent == "reviewer" for r in receipts)
+
+
+def test_external_missing_token_counts_are_not_priced_as_zero(caplog):
+    from cost_tracker.model_usage import PostgresModelUsage
+
+    class Connection:
+        def __init__(self):
+            self.queries = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, values):
+            self.queries.append((sql, values))
+
+    conn = Connection()
+    event = {
+        "event_id": "event-1", "ts": "2026-11-20T09:00:00+00:00",
+        "agent": "reviewer", "model_version": "gemini-test",
+        "route": "external", "ok": False, "reason": "external_error:RuntimeError",
+        "input_tokens": None, "output_tokens": None,
+    }
+    PostgresModelUsage(lambda: conn).record(event, "test-run", "subtok_" + "ab12" * 6, "standard")
+    assert len(conn.queries) == 1
+    assert "input token count unavailable" in caplog.text
+    assert "output token count unavailable" in caplog.text
+
+
+def test_gemini_missing_usage_metadata_is_not_treated_as_zero():
+    from types import SimpleNamespace
+    from agents.recommendation.agent import GeminiClient
+
+    client = SimpleNamespace(models=SimpleNamespace(
+        generate_content=lambda **kwargs: SimpleNamespace(text='{"ok":true}', usage_metadata=None)
+    ))
+    sink = MemorySink()
+    gateway = ModelGateway(ScriptedLLM([]), GeminiClient("gemini-test", client=client), sink)
+    gateway.client("recommendation").complete("system", "synthetic input")
+    assert sink.events[-1]["route"] == "external"
+    assert sink.events[-1]["input_tokens"] is None
+    assert sink.events[-1]["output_tokens"] is None
+
+
+def test_synthetic_fallback_persists_gemini_usage_with_thinking_tokens():
+    from types import SimpleNamespace
+    from agents.recommendation.agent import GeminiClient
+    from cost_tracker.model_usage import PostgresModelUsage
+    from cost_tracker.usage_event import UsageEvent
+    from orchestrator.observability import WorkflowObservability
+
+    class Connection:
+        def __init__(self):
+            self.queries = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, values):
+            self.queries.append((sql, values))
+
+    conn = Connection()
+    observer = WorkflowObservability(None, PostgresModelUsage(lambda: conn))
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kwargs: SimpleNamespace(
+        text='{"ok":true}',
+        usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=30, thoughts_token_count=20),
+    )))
+    gateway = ModelGateway(ScriptedLLM([]), GeminiClient("gemini-test", client=client), sink=observer)
+    with observer.subscriber("test-run", "subtok_" + "ab12" * 6, "standard"):
+        gateway.client("income").complete("system", "synthetic input")
+    measurements = [values for sql, values in conn.queries if "INSERT INTO model_usage\n" in sql]
+    receipts = [UsageEvent.model_validate_json(values[1]) for sql, values in conn.queries
+                if "INSERT INTO model_usage_outbox" in sql]
+    assert [row[6] for row in measurements] == ["local", "external"]
+    assert [(r.item, r.quantity) for r in receipts] == [
+        ("external-llm:input", 100), ("external-llm:output", 50),
+    ]
+
+
 def test_cpu_meter_failure_does_not_invent_cost(caplog):
     def broken_meter():
         raise RuntimeError("unavailable")
@@ -532,6 +653,61 @@ def test_worker_gateway_rejects_unavailable_local_model(worker_test_env, monkeyp
     monkeypatch.setattr(local_inference.client, "LocalLLMClient", UnavailableModel)
     with pytest.raises(RuntimeError, match="unavailable or rejected"):
         run_worker._local_gateway_writer()
+
+
+def test_synthetic_gateway_enables_gemini_only_when_opted_in(worker_test_env, monkeypatch):
+    import agents.recommendation.agent
+    import local_inference.client
+
+    class ReadyModel(ScriptedLLM):
+        def check_ready(self):
+            pass
+
+    local = ReadyModel(['{"ok":true}', RuntimeError("local unavailable")])
+    external = ScriptedLLM(['{"ok":true}'])
+    external.model_version = "gemini-test"
+    monkeypatch.setattr(local_inference.client, "LocalLLMClient", lambda *args, **kwargs: local)
+    monkeypatch.setattr(agents.recommendation.agent, "GeminiClient", lambda **kwargs: external)
+    monkeypatch.setenv("ORCHESTRATOR_SYNTHETIC_GEMINI", "1")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
+    sink = MemorySink()
+    gateway = run_worker._local_gateway_runtime(sink, allow_synthetic_gemini=True)
+    gateway.client("recommendation").complete("system", "synthetic input")
+    gateway.client("recommendation").complete("system", "synthetic input")
+    assert [event["route"] for event in sink.events] == ["local", "local", "external"]
+    assert len(external.calls) == 1
+
+    monkeypatch.delenv("ORCHESTRATOR_SYNTHETIC_GEMINI")
+    gateway = run_worker._local_gateway_runtime(allow_synthetic_gemini=True)
+    assert gateway._external_src is None
+
+
+def test_gemini_opt_in_requires_configuration_and_is_blocked_for_existing_data(worker_test_env, monkeypatch):
+    import local_inference.client
+    import model_gateway.cpu_meter
+
+    class ReadyModel(ScriptedLLM):
+        def check_ready(self):
+            pass
+
+    monkeypatch.setattr(local_inference.client, "LocalLLMClient", lambda *args, **kwargs: ReadyModel([]))
+    monkeypatch.setenv("ORCHESTRATOR_SYNTHETIC_GEMINI", "1")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_MODEL"):
+        run_worker._local_gateway_runtime(allow_synthetic_gemini=True)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        run_worker._local_gateway_runtime(allow_synthetic_gemini=True)
+
+    monkeypatch.setenv("ORCHESTRATOR_MODEL_BACKEND", "local-gateway-existing")
+    monkeypatch.setenv("ORCHESTRATOR_LLAMA_PID", "123")
+    monkeypatch.setattr(model_gateway.cpu_meter, "ProcessCpuMeter", lambda pid: type(
+        "Meter", (), {"read": lambda self: 0.0}
+    )())
+    gateway = run_worker._local_gateway_runtime(allow_synthetic_gemini=True)
+    assert gateway._external_src is None
 
 
 def test_existing_gateway_prints_draft_only_with_explicit_opt_in(worker_test_env, monkeypatch, capsys):

@@ -66,15 +66,35 @@ def _gateway_test_subscribers(dry_run: bool, publish: bool) -> set[str] | None:
     return ids
 
 
-def _local_gateway_runtime(sink=None):
+def _local_gateway_runtime(sink=None, *, measure_cpu: bool = False, allow_synthetic_gemini: bool = False):
     from local_inference.client import LocalLLMClient
     from model_gateway.gateway import GatewayConfig, MemorySink, ModelGateway
 
     local_key = _required_env("LLAMA_API_KEY")
+    requested_gemini = os.environ.get("ORCHESTRATOR_SYNTHETIC_GEMINI") == "1"
+    enable_gemini = (
+        allow_synthetic_gemini
+        and os.environ.get("ORCHESTRATOR_SYNTHETIC_DATA") == "1"
+        and os.environ.get("ORCHESTRATOR_MODEL_BACKEND") == "local-gateway"
+        and requested_gemini
+    )
+    external = None
+    external_model = None
+    if enable_gemini:
+        from agents.recommendation.agent import GeminiClient
+
+        external_model = _required_env("GEMINI_MODEL").strip()
+        key = _required_env("GEMINI_API_KEY").strip()
+        if not external_model or not key:
+            raise ValueError("GEMINI_MODEL and GEMINI_API_KEY must not be blank.")
+        external = GeminiClient(model=external_model, api_key=key)
+        logger.warning("Gemini fallback enabled for synthetic test data only; external calls may incur charges.")
+    elif requested_gemini:
+        logger.warning("Synthetic Gemini fallback ignored outside the synthetic local-gateway mode.")
     config = GatewayConfig(
         local_url="http://127.0.0.1:8080",
         local_model=os.environ.get("ORCHESTRATOR_LOCAL_MODEL", "granite-4.2-3b-Q4_K_M"),
-        external_model=None,
+        external_model=external_model,
     )
     local = LocalLLMClient(config.local_url, model=config.local_model, api_key=local_key, direct=True)
     try:
@@ -83,7 +103,7 @@ def _local_gateway_runtime(sink=None):
         raise RuntimeError("The local model server is unavailable or rejected LLAMA_API_KEY.") from None
 
     cpu_meter = None
-    if os.environ.get("ORCHESTRATOR_MODEL_BACKEND") == "local-gateway-existing":
+    if measure_cpu or os.environ.get("ORCHESTRATOR_MODEL_BACKEND") == "local-gateway-existing":
         from model_gateway.cpu_meter import ProcessCpuMeter
         import psutil
         try:
@@ -91,7 +111,7 @@ def _local_gateway_runtime(sink=None):
         except (ValueError, psutil.Error, RuntimeError) as exc:
             raise RuntimeError("ORCHESTRATOR_LLAMA_PID must identify an accessible llama-server process.") from exc
         cpu_meter = meter.read
-    return ModelGateway(local, sink=sink or MemorySink(), config=config, cpu_meter=cpu_meter)
+    return ModelGateway(local, external=external, sink=sink or MemorySink(), config=config, cpu_meter=cpu_meter)
 
 
 def _local_gateway_writer(sink=None, gateway=None):
@@ -99,7 +119,7 @@ def _local_gateway_writer(sink=None, gateway=None):
     from agents.recommendation.agent import PROMPT_VERSION
     from orchestrator.recommendation import GatewayRecommendationWriter
 
-    gateway = gateway or _local_gateway_runtime(sink)
+    gateway = gateway or _local_gateway_runtime(sink, allow_synthetic_gemini=True)
 
     def show_draft(result: ReviewedDraft) -> None:
         print(json.dumps({
@@ -185,10 +205,20 @@ async def serve() -> None:
             "Agent playbook tests require the synthetic local-gateway mode."
         )
     agent_dispatcher = None
+    agent_observability = None
     if enable_agent_tests:
         from orchestrator.agent_workflow import AgentWorkflowDispatcher
 
-        agent_gateway = _local_gateway_runtime()
+        if os.environ.get("ORCHESTRATOR_AGENT_COST_TRACKING") == "1":
+            from cost_tracker.model_usage import PostgresModelUsage
+            from orchestrator.observability import WorkflowObservability
+
+            usage_store = PostgresModelUsage(lambda: psycopg.connect(orchestrator_dsn))
+            agent_observability = WorkflowObservability(None, usage_store)
+            logger.warning("Synthetic agent model metering is best-effort; costs are estimates.")
+        agent_gateway = _local_gateway_runtime(
+            agent_observability, measure_cpu=agent_observability is not None, allow_synthetic_gemini=True
+        )
         agent_dispatcher = AgentWorkflowDispatcher(agent_gateway.client)
     main_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000, tz_aware=True)
     main_db = main_client[mongo_db_name]
@@ -360,7 +390,9 @@ async def serve() -> None:
             )
         workers.append(worker)
         if agent_dispatcher is not None:
-            workers.append(make_agent_test_worker(js, store, agent_dispatcher))
+            workers.append(make_agent_test_worker(
+                js, store, agent_dispatcher, observability=agent_observability,
+            ))
         for active_worker in workers:
             await active_worker.start()
         logger.info(

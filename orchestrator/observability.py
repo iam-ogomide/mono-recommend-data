@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 class WorkflowObservability:
-    def __init__(self, audit: AuditLog, usage: PostgresModelUsage):
+    def __init__(self, audit: AuditLog | None, usage: PostgresModelUsage):
         self._audit = audit
         self._usage = usage
         self._context: ContextVar[tuple[str, str, str] | None] = ContextVar("workflow_context", default=None)
@@ -30,6 +30,8 @@ class WorkflowObservability:
             self._context.reset(marker)
 
     def _append(self, event: AuditEvent) -> None:
+        if self._audit is None:
+            return
         try:
             self._audit.append(event)
         except AuditUnavailable:

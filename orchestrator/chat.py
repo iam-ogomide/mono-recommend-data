@@ -7,8 +7,9 @@ import logging
 import os
 import re
 import threading
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import redis
@@ -20,6 +21,9 @@ from orchestrator.agent_workflow import AgentWorkflowDispatcher
 from orchestrator.service import OrchestratorService
 from orchestrator.store import OrchestratorStore
 from orchestrator.subscriber_adapters import SYNTHETIC_SUBSCRIBER_TOKEN, SyntheticSubscriberAdapters
+
+if TYPE_CHECKING:
+    from orchestrator.observability import WorkflowObservability
 
 logger = logging.getLogger(__name__)
 SESSION_PATTERN = re.compile(r"^[0-9a-f]{32}$")
@@ -111,8 +115,10 @@ class SyntheticConciergeChat:
         dispatcher: AgentWorkflowDispatcher,
         adapters: SyntheticSubscriberAdapters,
         history: EncryptedChatHistory,
+        observability: WorkflowObservability | None = None,
     ) -> None:
         self.store, self.dispatcher, self.adapters, self.history = store, dispatcher, adapters, history
+        self.observability = observability
         self._lock = threading.Lock()
 
     def create_session(self) -> str:
@@ -140,9 +146,14 @@ class SyntheticConciergeChat:
                 if (subscriber_id != SYNTHETIC_SUBSCRIBER_TOKEN
                         or current_run_id != run_id or run_date != current_date):
                     raise ValueError("CHAT_RUN_CONTEXT_MISMATCH")
-                reviewed = self.dispatcher.dispatch_subscriber(
-                    "concierge", subscriber_id, self.adapters, question=question, summary=summary
+                measurement = (
+                    self.observability.subscriber(run_id, subscriber_id, self.adapters.plan(subscriber_id).value)
+                    if self.observability is not None else nullcontext()
                 )
+                with measurement:
+                    reviewed = self.dispatcher.dispatch_subscriber(
+                        "concierge", subscriber_id, self.adapters, question=question, summary=summary
+                    )
                 return {
                     "outcome": "COMPLETED",
                     "review_verdict": reviewed["review"]["verdict"],

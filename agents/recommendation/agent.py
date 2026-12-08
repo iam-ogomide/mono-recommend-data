@@ -359,6 +359,8 @@ class LLMResponse(BaseModel):
     text: str
     input_tokens: int = 0
     output_tokens: int = 0
+    input_tokens_reported: bool = True
+    output_tokens_reported: bool = True
  
  
 class LLMClient(Protocol):
@@ -413,10 +415,15 @@ class GeminiClient:
             config["response_json_schema"] = json_schema     # UNTESTED on the live API
         resp = self._client.models.generate_content(model=self.model_version, contents=user, config=config)
         usage = getattr(resp, "usage_metadata", None)
-        in_tok = getattr(usage, "prompt_token_count", 0) or 0
-        out_tok = (getattr(usage, "candidates_token_count", 0) or 0) + (getattr(usage, "thoughts_token_count", 0) or 0)
+        input_count = getattr(usage, "prompt_token_count", None)
+        output_count = getattr(usage, "candidates_token_count", None)
+        in_tok = input_count or 0
+        out_tok = (output_count or 0) + (getattr(usage, "thoughts_token_count", 0) or 0)
         # resp.text is None when blocked or empty; "" fails the format check -> normal retry/fallback
-        return LLMResponse(text=resp.text or "", input_tokens=in_tok, output_tokens=out_tok)
+        return LLMResponse(
+            text=resp.text or "", input_tokens=in_tok, output_tokens=out_tok,
+            input_tokens_reported=input_count is not None, output_tokens_reported=output_count is not None,
+        )
  
  
 # =============================================================================

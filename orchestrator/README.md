@@ -106,6 +106,13 @@ Start the synthetic worker as described above, with
 `ORCHESTRATOR_AGENT_PLAYBOOK_TESTS=1` in the worker terminal to enable the
 separate agent-event consumer. Then publish one sample event per desired agent:
 
+Optional synthetic Gemini fallback uses `ORCHESTRATOR_SYNTHETIC_GEMINI=1`,
+`GEMINI_MODEL`, and `GEMINI_API_KEY`. It is disabled by default and cannot be
+enabled in the existing-data gateway mode. External calls may incur charges;
+use only synthetic inputs. See
+[the agent test guide](../end-to-end-agent-testing-steps.md) for setup,
+limitations, and verification.
+
 ```powershell
 .\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent recommendation
 .\.venv\Scripts\python.exe -m orchestrator.publish_agent_test --agent identity_guardian
@@ -120,9 +127,18 @@ The publisher requires `ORCHESTRATOR_TEST_NATS_URL` to point to the dedicated
 synthetic test server. It uses a fixed synthetic subject token; do not adapt this
 test event to real subscriber data. The Concierge test uses its built-in
 synthetic fixtures. Each event creates an `agent:<name>` orchestrator run. Check
-the results in the test PostgreSQL database. Model usage for these playbook
-events stays in the worker's in-memory gateway sink and is not delivered to the
-Cost Tracker:
+the results in the test PostgreSQL database. Model usage stays in memory unless
+opt-in synthetic cost metering is enabled.
+
+To meter these events and synthetic Concierge chat, set
+`ORCHESTRATOR_AGENT_COST_TRACKING=1` and `ORCHESTRATOR_LLAMA_PID` in each
+process before starting it. Apply `cost_tracker/sql/create_model_usage.sql` to
+the test orchestrator database and run the cost-enabled agent worker and a
+separate Cost Tracker against isolated test resources. The worker publishes
+pending chat receipts only when chat uses the same test database. Recording
+failures are logged without stopping the request; prices are estimates and
+process-wide CPU measurement requires non-overlapping model calls. See
+[the agent test guide](../end-to-end-agent-testing-steps.md) for full setup.
 
 The worker logs each agent test's run ID, agent and final run status. A
 PostgreSQL error is logged with its exception type and SQLSTATE, without

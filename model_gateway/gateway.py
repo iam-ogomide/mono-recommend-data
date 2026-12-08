@@ -271,6 +271,10 @@ class ModelGateway:
         resp = provider.complete(system, user, max_output_tokens=limit, json_schema=json_schema)
         wall_ms = (time.perf_counter() - t0) * 1000.0
         extra: dict[str, Any] = {"latency_ms": round(wall_ms)}
+        if not resp.input_tokens_reported:
+            extra["input_tokens_unavailable"] = True
+        if not resp.output_tokens_reported:
+            extra["output_tokens_unavailable"] = True
         stats = getattr(provider, "stats", [])
         if tier == "local":
             extra["local_seconds"] = round(wall_ms / 1000.0, 3)          # elapsed time, not measured CPU time

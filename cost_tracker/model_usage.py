@@ -31,14 +31,29 @@ class PostgresModelUsage:
         if looks_like_identifier(run_id):
             raise ValueError("Invalid run ID")
         cpu_seconds = event.get("cpu_seconds")
-        receipt = None
-        if cpu_seconds is not None:
-            receipt = UsageEvent(
+        receipts = []
+        if event["route"] == "local" and cpu_seconds is not None:
+            receipts.append(UsageEvent(
                 event_id=event["event_id"], occurred_at=event["ts"],
                 source="model_gateway", tier="local", item=event["model_version"],
                 quantity=cpu_seconds, unit="cpu_seconds", plan=plan,
                 subscriber_ref=subscriber_token, agent=event["agent"], run_id=run_id,
-            )
+            ))
+        elif event["route"] == "external":
+            for direction in ("input", "output"):
+                quantity = event.get(f"{direction}_tokens")
+                if quantity is None:
+                    logger.warning("Model cost receipt missing: %s token count unavailable run_id=%s", direction, run_id)
+                    continue
+                receipts.append(UsageEvent(
+                    event_id=f"{event['event_id']}-{direction}", occurred_at=event["ts"],
+                    source="model_gateway", tier="external", item=f"external-llm:{direction}",
+                    quantity=quantity, unit="tokens", plan=plan,
+                    subscriber_ref=subscriber_token, agent=event["agent"], run_id=run_id,
+                ))
+        elif event["route"] == "local":
+            logger.warning("Model cost receipt missing: CPU measurement unavailable run_id=%s", run_id)
+        for receipt in receipts:
             usage_to_bus_event(receipt)
         values = (
             event["event_id"], event["ts"], run_id, subscriber_token,
@@ -55,14 +70,12 @@ class PostgresModelUsage:
                    ON CONFLICT (event_id) DO NOTHING""",
                 values,
             )
-            if receipt is not None:
+            for receipt in receipts:
                 conn.execute(
                     """INSERT INTO model_usage_outbox (event_id, receipt)
                        VALUES (%s, %s::jsonb) ON CONFLICT (event_id) DO NOTHING""",
                     (receipt.event_id, receipt.model_dump_json()),
                 )
-            else:
-                logger.warning("Model cost receipt missing: CPU measurement unavailable run_id=%s", run_id)
 
     def pending(self) -> list[tuple[str, dict]]:
         with self._connect() as conn:

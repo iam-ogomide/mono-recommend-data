@@ -36,6 +36,35 @@ remains fail-closed. This is not production-ready.
 Older `model_usage` rows without CPU measurements cannot be priced accurately
 by this integration; it only creates receipts for new measured calls.
 
+## Synthetic agent and chat metering
+
+Set `ORCHESTRATOR_AGENT_COST_TRACKING=1` and `ORCHESTRATOR_LLAMA_PID` in the
+synthetic agent worker and, separately, in the synthetic chat API. The setting
+is opt-in and does not enable real-user agent workflows. Writer and reviewer
+attempts use the existing `model_usage` and `model_usage_outbox` tables in
+`ORCHESTRATOR_TEST_DATABASE_URL`; their run ID and the synthetic subscriber
+token and plan are recorded. Deterministic work with no model call creates no
+model receipt. When synthetic Gemini fallback is enabled, reported input and
+output tokens create separate `external-llm:input` and `external-llm:output`
+receipts for each attempt. Missing token counts are warned about, not priced
+as zero; failed requests can incur provider charges without reporting usage.
+
+The synthetic agent worker publishes pending receipts, including chat receipts
+when both use the same test PostgreSQL database. The chat API itself does not
+publish them: if the worker is down, saved receipts remain pending until a
+cost-enabled worker restarts against that database. Run a separate Cost Tracker
+consumer on the same dedicated test NATS server with a dedicated test ledger
+database and Redis instance. See
+[the agent test guide](../end-to-end-agent-testing-steps.md) for setup and SQL.
+Do not mix test receipts or counters with existing-data resources.
+
+Measurement and usage persistence are best-effort: a failure logs a warning,
+the request continues, and an unsaved measurement cannot be replayed. Saved
+receipts are retried. CPU is measured for the whole llama-server process, so
+do not overlap calls from the agent worker, chat, or other clients; timeout
+work may also make attribution inaccurate. Both local and external prices
+remain placeholders and do not represent actual bills.
+
 ## Run the consumer
 
 From the repository root, set these values in the environment or `.env`:

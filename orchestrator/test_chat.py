@@ -9,6 +9,8 @@ import redis
 
 from agents.concierge.agent import GOLDEN
 from agents.recommendation.agent import ScriptedLLM
+from cost_tracker.model_usage import PostgresModelUsage
+from model_gateway.gateway import ModelGateway
 from orchestrator import chat_api
 from orchestrator.agent_workflow import AgentWorkflowDispatcher
 from orchestrator.chat import (
@@ -19,6 +21,7 @@ from orchestrator.chat_api import ChatServer
 from orchestrator.chat_cli import _post
 from orchestrator.store import InMemoryOrchestratorStore
 from orchestrator.subscriber_adapters import SYNTHETIC_SUBSCRIBER_TOKEN, sample_subscriber_adapters
+from orchestrator.observability import WorkflowObservability
 
 
 class FakeCollection:
@@ -107,6 +110,41 @@ def test_reviewed_turns_go_through_orchestrator_and_rebuild_encrypted_history():
     assert "Earlier in this chat" in writer.calls[1]["user"]
     assert len(reviewer.calls) == 2
     assert len(chat.history.recent(session)) == 2
+
+
+def test_chat_records_writer_and_reviewer_usage_with_run_and_synthetic_plan():
+    class Connection:
+        def __init__(self):
+            self.queries = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, values):
+            self.queries.append((sql, values))
+
+    conn = Connection()
+    observer = WorkflowObservability(None, PostgresModelUsage(lambda: conn))
+    samples = iter([1.0, 1.5, 2.0, 3.0])
+    model = ScriptedLLM([GOLDEN[0][3], '{"verdict":"pass","reasons":[]}'])
+    model.model_version = "granite-4.2-3b-Q4_K_M"
+    gateway = ModelGateway(model, sink=observer, cpu_meter=lambda: next(samples))
+    history = EncryptedChatHistory(FakeCollection(), FakeCache(), b"t" * 32)
+    chat = SyntheticConciergeChat(
+        InMemoryOrchestratorStore(), AgentWorkflowDispatcher(gateway.client),
+        sample_subscriber_adapters(), history, observability=observer,
+    )
+    result = chat.turn(chat.create_session(), "What's my CRC score?")
+    receipts = [json.loads(values[1]) for sql, values in conn.queries
+                if "INSERT INTO model_usage_outbox" in sql]
+    assert [receipt["agent"] for receipt in receipts] == ["concierge", "reviewer"]
+    assert [receipt["quantity"] for receipt in receipts] == [0.5, 1.0]
+    assert all(receipt["run_id"] == result["run_id"] for receipt in receipts)
+    assert all(receipt["subscriber_ref"] == SYNTHETIC_SUBSCRIBER_TOKEN
+               and receipt["plan"] == "standard" for receipt in receipts)
 
 
 def test_rejected_review_never_delivers_or_remembers_unsafe_draft():
